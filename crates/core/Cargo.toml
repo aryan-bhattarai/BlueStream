@@ -1,0 +1,17 @@
+[package]
+name = "bluestream-core"
+description = "Pure functional core of bluestream: protocol, lifecycle, store, engine. No I/O."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true
