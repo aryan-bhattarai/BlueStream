@@ -100,9 +100,18 @@ pub fn init(config: EngineConfig) -> State {
     restore(config, Store::default())
 }
 
-/// Rebuild engine state around a previously persisted store.
+/// Rebuild engine state around a previously persisted store. Messages that
+/// were in flight when the app stopped are re-queued for retransmission.
 pub fn restore(config: EngineConfig, store: Store) -> State {
     let next_seq = store::last_seq(&store, &config.device_id) + 1;
+    let in_flight: Vec<MessageId> = store::in_flight(&store)
+        .iter()
+        .map(|r| r.message.id.clone())
+        .collect();
+    let store = in_flight.iter().fold(store, |s, id| {
+        let updated_at = store::get(&s, id).map_or(Timestamp(0), |r| r.updated_at);
+        store::apply(s, id, Event::LinkLost, updated_at).0
+    });
     State {
         config,
         link: Link::Down,

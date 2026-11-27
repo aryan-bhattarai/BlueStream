@@ -5,6 +5,7 @@
 //! effects are returned as data (`engine::Effect`) for the shell to perform.
 //!
 //! Module map (see docs/ARCHITECTURE.md §8):
+//! - [`capture`]: select-mode send/skip decisions
 //! - [`ids`]: validated identifier/content newtypes
 //! - [`message`]: the `Message` ADT and its wire form
 //! - [`frame`]: peer protocol frames + JSON codec
@@ -15,6 +16,7 @@
 //! - [`connection`]: link-manager state machine
 //! - [`engine`]: composes all of the above into `step`/`submit`/`mark`
 
+pub mod capture;
 pub mod connection;
 pub mod engine;
 pub mod frame;

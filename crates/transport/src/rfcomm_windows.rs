@@ -7,7 +7,7 @@
 //!
 //! The devices must already be paired in Windows Settings → Bluetooth.
 
-use crate::{BtAddr, Link, Listener, TransportError, SERVICE_UUID};
+use crate::{BtAddr, Link, Listener, TransportError, DEFAULT_RFCOMM_CHANNEL, SERVICE_UUID};
 use std::io::{self, Read, Write};
 use std::mem::{size_of, zeroed};
 use std::sync::{Arc, Once};
@@ -127,21 +127,9 @@ fn link_from(sock: Sock, peer: String) -> Link {
     }
 }
 
-pub fn connect(address: BtAddr, channel: Option<u8>) -> Result<Link, TransportError> {
+fn connect_with(address: BtAddr, service: GUID, port: u32) -> Result<Link, TransportError> {
     let sock = new_socket()?;
-    let addr = match channel {
-        Some(c) => sockaddr(
-            address.0,
-            GUID {
-                data1: 0,
-                data2: 0,
-                data3: 0,
-                data4: [0; 8],
-            },
-            u32::from(c),
-        ),
-        None => sockaddr(address.0, service_guid(), 0), // Windows resolves the channel via SDP
-    };
+    let addr = sockaddr(address.0, service, port);
     // SAFETY: addr is a valid SOCKADDR_BTH of ADDR_LEN bytes.
     let rc = unsafe {
         ws_connect(
@@ -151,8 +139,28 @@ pub fn connect(address: BtAddr, channel: Option<u8>) -> Result<Link, TransportEr
         )
     };
     match rc {
-        SOCKET_ERROR => Err(last_error("RFCOMM connect (paired? peer listening?)")),
+        SOCKET_ERROR => Err(last_error(
+            "RFCOMM connect (paired? peer running bluestream?)",
+        )),
         _ => Ok(link_from(sock, format!("rfcomm:{address}"))),
+    }
+}
+
+const NO_GUID: GUID = GUID {
+    data1: 0,
+    data2: 0,
+    data3: 0,
+    data4: [0; 8],
+};
+
+/// No channel given: try the standard bluestream channel first, then let
+/// Windows look the service up via SDP (a Windows peer may have fallen back
+/// to another channel).
+pub fn connect(address: BtAddr, channel: Option<u8>) -> Result<Link, TransportError> {
+    match channel {
+        Some(c) => connect_with(address, NO_GUID, u32::from(c)),
+        None => connect_with(address, NO_GUID, u32::from(DEFAULT_RFCOMM_CHANNEL))
+            .or_else(|_| connect_with(address, service_guid(), 0)),
     }
 }
 
@@ -198,21 +206,21 @@ impl Drop for SdpRecord {
 }
 
 pub fn listen(channel: Option<u8>) -> Result<Listener, TransportError> {
-    let sock = new_socket()?;
-    let addr = sockaddr(
-        0,
-        GUID {
-            data1: 0,
-            data2: 0,
-            data3: 0,
-            data4: [0; 8],
-        },
-        channel.map_or(BT_PORT_ANY, u32::from),
-    );
-    // SAFETY: addr is a valid SOCKADDR_BTH.
-    if unsafe { bind(sock.0, (&addr as *const SOCKADDR_BTH).cast(), ADDR_LEN) } == SOCKET_ERROR {
-        return Err(last_error("RFCOMM bind (channel in use?)"));
-    }
+    // Bind the requested channel; with none requested, prefer the standard
+    // bluestream channel so every OS agrees, falling back to any free one.
+    let try_bind = |port: u32| -> Result<Sock, TransportError> {
+        let sock = new_socket()?;
+        let addr = sockaddr(0, NO_GUID, port);
+        // SAFETY: addr is a valid SOCKADDR_BTH.
+        match unsafe { bind(sock.0, (&addr as *const SOCKADDR_BTH).cast(), ADDR_LEN) } {
+            SOCKET_ERROR => Err(last_error("RFCOMM bind (channel in use?)")),
+            _ => Ok(sock),
+        }
+    };
+    let sock = match channel {
+        Some(c) => try_bind(u32::from(c))?,
+        None => try_bind(u32::from(DEFAULT_RFCOMM_CHANNEL)).or_else(|_| try_bind(BT_PORT_ANY))?,
+    };
     // SAFETY: bound socket.
     if unsafe { ws_listen(sock.0, 2) } == SOCKET_ERROR {
         return Err(last_error("RFCOMM listen"));

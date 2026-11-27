@@ -10,6 +10,7 @@
 //! that unblocks both. Nothing above this crate knows which transport is used.
 //! Address parsing is pure and lives in [`spec`].
 
+pub mod devices;
 pub mod spec;
 mod tcp;
 
@@ -22,6 +23,7 @@ use std::io::{Read, Write};
 use std::sync::Arc;
 use thiserror::Error;
 
+pub use devices::{paired_devices, PairedDevice};
 pub use spec::{
     parse_endpoint, parse_listen, BtAddr, Endpoint, ListenSpec, DEFAULT_RFCOMM_CHANNEL,
     DEFAULT_TCP_PORT,

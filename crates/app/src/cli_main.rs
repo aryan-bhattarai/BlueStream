@@ -1,0 +1,139 @@
+//! `bluestream-cli`: talk to the running bluestream app from scripts,
+//! terminals and agents.
+
+use bluestream::client::{encode_query, ApiClient};
+use bluestream::mcp;
+use serde_json::{json, Value};
+use std::io::Read;
+
+const USAGE: &str = "\
+bluestream-cli — talk to the running bluestream app
+
+USAGE:
+  bluestream-cli status
+  bluestream-cli send <text>|-          send text (\"-\" reads stdin)
+  bluestream-cli reply <message_id> <text>|-
+  bluestream-cli inbox [--all]          unread incoming messages (or all)
+  bluestream-cli read <message_id>      mark read
+  bluestream-cli done <message_id>      mark processed
+  bluestream-cli wait [--reply-to ID] [--timeout SECS]
+  bluestream-cli mcp                    run as an MCP server on stdio (for AI agents)
+  bluestream-cli setup-agent            install the agent skill + register with Claude Code
+  bluestream-cli skill                  print the agent skill (for other agent frameworks)
+";
+
+fn text_arg(rest: &[String]) -> Result<String, String> {
+    match rest {
+        [dash] if dash == "-" => {
+            let mut s = String::new();
+            std::io::stdin()
+                .read_to_string(&mut s)
+                .map_err(|e| e.to_string())?;
+            Ok(s)
+        }
+        [] => Err("missing text".into()),
+        words => Ok(words.join(" ")),
+    }
+}
+
+fn flag(args: &[String], name: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+}
+
+fn line(v: &Value) -> String {
+    format!(
+        "[{}] {} {} ({}, {}): {}",
+        v["message_id"].as_str().unwrap_or("?"),
+        if v["direction"] == "in" { "<-" } else { "->" },
+        v["sender_id"].as_str().unwrap_or("?"),
+        v["message_type"].as_str().unwrap_or("?"),
+        v["status"].as_str().unwrap_or("?"),
+        v["content"].as_str().unwrap_or("")
+    )
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    let api = || ApiClient::from_local_install();
+    match args.split_first().map(|(c, r)| (c.as_str(), r)) {
+        Some(("mcp", _)) => {
+            mcp::run_stdio();
+            Ok(())
+        }
+        Some(("setup-agent", _)) => {
+            bluestream::agents::setup_all()
+                .iter()
+                .for_each(|l| println!("{l}"));
+            Ok(())
+        }
+        Some(("skill", _)) => {
+            print!("{}", bluestream::agents::SKILL_MD);
+            Ok(())
+        }
+        Some(("status", _)) => {
+            let s = api()?.get("/v1/status")?;
+            println!("{}", serde_json::to_string_pretty(&s).unwrap_or_default());
+            Ok(())
+        }
+        Some(("send", rest)) => {
+            let r = api()?.post("/v1/messages", &json!({"content": text_arg(rest)?}))?;
+            println!("{}", line(&r));
+            Ok(())
+        }
+        Some(("reply", [id, rest @ ..])) => {
+            let r = api()?.post(
+                &format!("/v1/messages/{id}/reply"),
+                &json!({"content": text_arg(rest)?}),
+            )?;
+            println!("{}", line(&r));
+            Ok(())
+        }
+        Some(("inbox", rest)) => {
+            let unread = !rest.iter().any(|a| a == "--all");
+            let list = api()?.get(&format!(
+                "/v1/messages?{}",
+                encode_query(&[("direction", "in".into()), ("unread", unread.to_string())])
+            ))?;
+            let items = list.as_array().cloned().unwrap_or_default();
+            if items.is_empty() {
+                println!("(no messages)");
+            }
+            items.iter().for_each(|m| println!("{}", line(m)));
+            Ok(())
+        }
+        Some((cmd @ ("read" | "done"), [id])) => {
+            let action = if cmd == "read" { "read" } else { "processed" };
+            let r = api()?.post(&format!("/v1/messages/{id}/{action}"), &json!({}))?;
+            println!("{}", line(&r));
+            Ok(())
+        }
+        Some(("wait", rest)) => {
+            let timeout = flag(rest, "--timeout")
+                .and_then(|t| t.parse::<u64>().ok())
+                .unwrap_or(60)
+                * 1000;
+            let mut q = vec![("timeout_ms", timeout.to_string())];
+            q.extend(flag(rest, "--reply-to").map(|r| ("in_reply_to", r)));
+            let r = api()?.get(&format!("/v1/wait?{}", encode_query(&q)))?;
+            match r["messages"].as_array() {
+                Some(ms) if !ms.is_empty() => ms.iter().for_each(|m| println!("{}", line(m))),
+                _ => println!("(timed out)"),
+            }
+            Ok(())
+        }
+        _ => {
+            print!("{USAGE}");
+            Ok(())
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Err(e) = run(&args) {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}

@@ -220,6 +220,18 @@ pub fn prune(store: Store, policy: Retention, now: Timestamp) -> Store {
     }
 }
 
+/// Rebuild a store from persisted records (later duplicates are ignored).
+pub fn from_records(records: impl IntoIterator<Item = Record>) -> Store {
+    records
+        .into_iter()
+        .fold(Store::default(), |s, r| insert(s, r).0)
+}
+
+/// All records, for persistence.
+pub fn records(store: &Store) -> Vec<Record> {
+    store.records.values().cloned().collect()
+}
+
 pub fn len(store: &Store) -> usize {
     store.records.len()
 }

@@ -8,7 +8,7 @@
 use std::fmt;
 
 pub const DEFAULT_TCP_PORT: u16 = 47801;
-/// Fixed channel used when no SDP lookup is possible (Linux side).
+/// Standard bluestream RFCOMM channel, used on every OS unless overridden.
 pub const DEFAULT_RFCOMM_CHANNEL: u8 = 22;
 
 /// A 48-bit Bluetooth device address, stored as the u64 Windows uses

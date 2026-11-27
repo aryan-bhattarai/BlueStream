@@ -271,6 +271,27 @@ fn link_loss_requeues_in_flight() {
 }
 
 #[test]
+fn restore_requeues_in_flight_and_continues_sequence() {
+    let (a, _, _, _) = connect(engine_for("a"), engine_for("b"), t(1));
+    let (a, _, _) = submit_ok(a, request("x"), ids("1"), t(2));
+    assert_eq!(
+        store::get(&a.store, &mid("m-1")).unwrap().status,
+        Status::Sent { attempts: 1 }
+    );
+    // Persist + reload.
+    let saved = store::records(&a.store);
+    let json = serde_json::to_string(&saved).unwrap();
+    let loaded: Vec<store::Record> = serde_json::from_str(&json).unwrap();
+    let a = engine::restore(a.config.clone(), store::from_records(loaded));
+    assert_eq!(
+        store::get(&a.store, &mid("m-1")).unwrap().status,
+        Status::Retrying { attempts: 1 }
+    );
+    let (_, _, r) = submit_ok(a, request("y"), ids("2"), t(3));
+    assert_eq!(r.message.seq, 2, "sequence numbers continue after restart");
+}
+
+#[test]
 fn rejects_spoofed_sender_and_self_connection() {
     // B is connected to A; a Data frame claiming to come from "mallory" is dropped.
     let (_, b, _, _) = connect(engine_for("a"), engine_for("b"), t(1));
