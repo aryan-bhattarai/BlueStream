@@ -321,24 +321,16 @@ fn spawn_ticker(tx: Sender<Event>) {
 }
 
 fn link_manager(role: Role, events: Sender<Event>) {
+    match role {
+        Role::Dial { endpoint, code } => dial_loop(&endpoint, &code, &events),
+        Role::Listen { spec, code } => accept_loop(&spec, &code, &events),
+    }
+}
+
+/// Connecting side: dial, keep the link, and re-dial with backoff when it drops.
+fn dial_loop(endpoint: &Endpoint, code: &str, events: &Sender<Event>) {
     let note = |s: String| {
         let _ = events.send(Event::Note(s));
-    };
-    let mut listener = match &role {
-        Role::Listen { spec, code } => match transport::listen(spec, code) {
-            Ok(l) => {
-                note(format!(
-                    "waiting for the other computer on port {}",
-                    spec.port
-                ));
-                Some(l)
-            }
-            Err(e) => {
-                note(format!("cannot listen on port {}: {e}", spec.port));
-                return;
-            }
-        },
-        Role::Dial { .. } => None,
     };
     let policy = Backoff {
         max_ms: 10_000,
@@ -349,28 +341,21 @@ fn link_manager(role: Role, events: Sender<Event>) {
     let mut gen = 0u64;
     loop {
         let event = match action {
-            ConnAction::Connect => {
-                let attempt = match (&role, listener.as_mut()) {
-                    (Role::Dial { endpoint, code }, _) => transport::connect(endpoint, code),
-                    (Role::Listen { .. }, Some(l)) => transport::accept(l),
-                    (Role::Listen { .. }, None) => return,
-                };
-                match attempt {
-                    Ok(link) => {
-                        gen += 1;
-                        note(format!("linked with {}", link.peer));
-                        state = connection::step(state, ConnEvent::Established, policy, jitter()).0;
-                        pump_link(link, gen, &events);
-                        let _ = events.send(Event::Lost { gen });
-                        note("link lost — reconnecting".into());
-                        ConnEvent::Lost
-                    }
-                    Err(e) => {
-                        note(format!("connect failed: {e}"));
-                        ConnEvent::AttemptFailed
-                    }
+            ConnAction::Connect => match transport::connect(endpoint, code) {
+                Ok(link) => {
+                    gen += 1;
+                    note(format!("linked with {}", link.peer));
+                    state = connection::step(state, ConnEvent::Established, policy, jitter()).0;
+                    pump_link(link, gen, events);
+                    let _ = events.send(Event::Lost { gen });
+                    note("link lost — reconnecting".into());
+                    ConnEvent::Lost
                 }
-            }
+                Err(e) => {
+                    note(format!("connect failed: {e}"));
+                    ConnEvent::AttemptFailed
+                }
+            },
             ConnAction::Wait { ms } => {
                 thread::sleep(Duration::from_millis(ms));
                 ConnEvent::BackoffElapsed
@@ -378,6 +363,41 @@ fn link_manager(role: Role, events: Sender<Event>) {
             ConnAction::GiveUp | ConnAction::Nothing => return,
         };
         (state, action) = connection::step(state, event, policy, jitter());
+    }
+}
+
+/// Waiting side: keep accepting at all times. A new authorised connection
+/// replaces the current one (e.g. the other computer woke up or restarted
+/// before its old connection timed out); wrong codes are refused at once.
+fn accept_loop(spec: &ListenSpec, code: &str, events: &Sender<Event>) {
+    let note = |s: String| {
+        let _ = events.send(Event::Note(s));
+    };
+    let mut listener = match transport::listen(spec, code) {
+        Ok(l) => l,
+        Err(e) => return note(format!("cannot listen on port {}: {e}", spec.port)),
+    };
+    note(format!(
+        "waiting for the other computer on port {}",
+        spec.port
+    ));
+    let mut gen = 0u64;
+    loop {
+        match transport::accept(&mut listener) {
+            Ok(link) => {
+                gen += 1;
+                note(format!("linked with {}", link.peer));
+                let (events, this) = (events.clone(), gen);
+                thread::spawn(move || {
+                    pump_link(link, this, &events);
+                    let _ = events.send(Event::Lost { gen: this });
+                });
+            }
+            Err(e) => {
+                note(format!("accept failed: {e}"));
+                thread::sleep(Duration::from_millis(500));
+            }
+        }
     }
 }
 
@@ -453,6 +473,7 @@ fn engine_loop(
             }
             Event::Lost { gen } if current(&link, gen) => {
                 link = None;
+                note = "connection lost — waiting to reconnect".into();
                 engine::step(state, Input::LinkDown { now: now() })
             }
             Event::Frame { gen, frame } if current(&link, gen) => {

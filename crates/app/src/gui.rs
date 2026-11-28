@@ -705,7 +705,7 @@ impl Panel {
             });
             doc(ui, "Teleprompter on your phone", false, &|ui| {
                 text(ui, "Settings → Teleprompter shows a QR code. Scan it with your phone (same Wi-Fi) to open a full-screen prompter that shows replies word by word while they are being written.");
-                text(ui, "On the phone: A−/A+ text size, Follow keeps the newest text in view, ▶ Scroll scrolls at a steady speed, Mirror flips for prompter glass, Answers only hides your own requests. Tap the screen to show the controls.");
+                text(ui, "On the phone: A−/A+ text size, Follow keeps the newest text in view, ▶ Scroll scrolls at a steady speed, Mirror flips for prompter glass, Hide mine hides what this computer sent. Tap the screen to show the controls. The page reconnects by itself after the phone sleeps — scan the QR code once.");
                 text(ui, "Replies stream live when the other side uses `bluestream-cli stream` or an agent's bluestream_stream tool, e.g.:");
                 code(ui, "some-command | bluestream-cli stream --reply-to <id>");
                 hint(ui, "The link contains a secret key; anyone with it on your network can read the conversation. Turn sharing off when not needed.");

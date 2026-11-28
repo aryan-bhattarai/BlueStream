@@ -22,6 +22,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+/// Seconds between heartbeats on an idle stream (the page reconnects if
+/// it hears nothing for a few of these).
+pub const HEARTBEAT_SECS: u64 = 10;
+
 /// How many items the page keeps / gets on connect.
 pub const FEED_LEN: usize = 40;
 
@@ -270,7 +274,11 @@ fn stream_events(req: tiny_http::Request, hub: Hub) {
             .and_then(|()| w.flush())
             .is_ok()
     };
-    if w.write_all(head.as_bytes()).is_err() || !send(&mut w, &snapshot) {
+    // `retry:` tells the browser to reconnect after 2 s if the stream drops.
+    if w.write_all(head.as_bytes()).is_err()
+        || w.write_all(b"retry: 2000\n\n").is_err()
+        || !send(&mut w, &snapshot)
+    {
         return;
     }
     loop {
@@ -278,12 +286,11 @@ fn stream_events(req: tiny_http::Request, hub: Hub) {
             let _ = send(&mut w, &json!({"type": "off"}).to_string());
             return;
         }
-        let ok = match rx.recv_timeout(Duration::from_secs(10)) {
+        let ok = match rx.recv_timeout(Duration::from_secs(HEARTBEAT_SECS)) {
             Ok(event) => send(&mut w, &event),
-            // Comment line keeps proxies/phones from closing an idle stream.
-            Err(RecvTimeoutError::Timeout) => {
-                w.write_all(b": ping\n\n").and_then(|()| w.flush()).is_ok()
-            }
+            // A real event (not a comment), so the page can tell the stream is
+            // alive and reconnect when heartbeats stop.
+            Err(RecvTimeoutError::Timeout) => send(&mut w, r#"{"type":"ping"}"#),
             Err(RecvTimeoutError::Disconnected) => false,
         };
         if !ok {
@@ -338,10 +345,10 @@ pub const PAGE: &str = r##"<!doctype html>
   .item { margin: 0 0 1.4em; white-space: pre-wrap; overflow-wrap: anywhere; }
   .meta { font-size: 13px; color: #8a8a8a; letter-spacing: .04em; text-transform: uppercase; margin-bottom: .3em; }
   .text { font-size: var(--size); line-height: 1.35; font-weight: 500; }
-  .item.request .text, .item.notification .text { font-size: calc(var(--size) * .55); color: #9aa4ad; font-weight: 400; }
+  .item.out .text { font-size: calc(var(--size) * .55); color: #9aa4ad; font-weight: 400; }
   .item.live .text::after { content: "▍"; color: #4cc2ff; animation: blink 1s steps(1) infinite; }
   @keyframes blink { 50% { opacity: 0; } }
-  body.answers-only .item.request, body.answers-only .item.notification { display: none; }
+  body.hide-mine .item.out { display: none; }
   #empty { color: #777; font-size: 20px; text-align: center; margin-top: 20vh; }
   #bar { position: fixed; left: 0; right: 0; bottom: 0; display: flex; flex-wrap: wrap; gap: 8px; justify-content: center;
          padding: 10px 10px calc(10px + env(safe-area-inset-bottom)); background: rgba(20,20,20,.92);
@@ -351,17 +358,18 @@ pub const PAGE: &str = r##"<!doctype html>
   #bar button.on { background: #1e88e5; }
   #dot { position: fixed; top: 10px; right: 12px; width: 10px; height: 10px; border-radius: 50%; background: #757575; z-index: 6; }
   #dot.up { background: #6ccb5f; }
+  #net { position: fixed; top: 6px; right: 28px; font-size: 12px; color: #999; z-index: 6; }
   #speed { color: #bbb; font-size: 14px; align-self: center; min-width: 3.5em; text-align: center; }
 </style>
 </head>
-<body class="answers-only">
-<div id="dot" title="connection"></div>
-<div id="scroller"><div id="feed"></div><div id="empty">Waiting for text…<br><small>Replies sent to this computer appear here as they are written.</small></div></div>
+<body class="hide-mine">
+<div id="dot" title="connection"></div><div id="net"></div>
+<div id="scroller"><div id="feed"></div><div id="empty">Waiting for text…<br><small>Text sent to this computer appears here as it is written.</small></div></div>
 <div id="bar">
   <button id="smaller">A−</button><button id="bigger">A+</button>
   <button id="follow" class="on">Follow</button>
   <button id="play">▶ Scroll</button><button id="slower">−</button><span id="speed"></span><button id="faster">+</button>
-  <button id="answers" class="on">Answers only</button>
+  <button id="mine" class="on">Hide mine</button>
   <button id="mirror">Mirror</button>
   <button id="clear">Clear</button>
   <button id="full">⛶</button>
@@ -373,7 +381,7 @@ pub const PAGE: &str = r##"<!doctype html>
   const feed = $("feed"), scroller = $("scroller"), empty = $("empty");
   const store = (k, v) => { try { v === undefined ? 0 : localStorage.setItem("bs." + k, JSON.stringify(v)); return JSON.parse(localStorage.getItem("bs." + k)); } catch { return null; } };
   const state = {
-    size: store("size") || 34, follow: store("follow") ?? true, answers: store("answers") ?? true,
+    size: store("size") || 34, follow: store("follow") ?? true, mine: store("hideMine") ?? true,
     mirror: store("mirror") ?? false, speed: store("speed") || 40, playing: false,
   };
   const items = new Map();
@@ -381,14 +389,15 @@ pub const PAGE: &str = r##"<!doctype html>
   function apply() {
     document.documentElement.style.setProperty("--size", state.size + "px");
     document.body.classList.toggle("mirror", state.mirror);
-    document.body.classList.toggle("answers-only", state.answers);
+    document.body.classList.toggle("hide-mine", state.mine);
     $("follow").classList.toggle("on", state.follow);
-    $("answers").classList.toggle("on", state.answers);
+    $("mine").classList.toggle("on", state.mine);
     $("mirror").classList.toggle("on", state.mirror);
     $("play").classList.toggle("on", state.playing);
     $("play").textContent = state.playing ? "❚❚ Scroll" : "▶ Scroll";
     $("speed").textContent = state.speed + " px/s";
-    ["size", "follow", "answers", "mirror", "speed"].forEach((k) => store(k, state[k]));
+    ["size", "follow", "mirror", "speed"].forEach((k) => store(k, state[k]));
+    store("hideMine", state.mine);
   }
 
   function label(it) {
@@ -406,7 +415,7 @@ pub const PAGE: &str = r##"<!doctype html>
       feed.appendChild(el);
       items.set(it.id, el);
     }
-    el.className = "item " + it.kind + (it.live ? " live" : "");
+    el.className = "item " + it.kind + " " + it.dir + (it.live ? " live" : "");
     el.dataset.live = it.live ? "1" : "";
     el._it = it;
     el.querySelector(".meta").textContent = label(it);
@@ -421,21 +430,52 @@ pub const PAGE: &str = r##"<!doctype html>
 
   function onEvent(msg) {
     if (msg.type === "snapshot") { feed.innerHTML = ""; items.clear(); msg.items.forEach(render); }
+    else if (msg.type === "ping") return;
     else if (msg.type === "item") render(msg.item);
     else if (msg.type === "delta") {
       const el = items.get(msg.id);
       if (el) { el._it.text += msg.text; el.querySelector(".text").textContent = el._it.text; }
-    } else if (msg.type === "off") { $("dot").className = ""; }
+    } else if (msg.type === "off") { status("teleprompter turned off"); }
     empty.style.display = items.size ? "none" : "block";
     followNow();
   }
 
+  // ---- connection: stays up for as long as the page is open ----------------
+  // Phones drop background connections (screen off, app switch) and browsers
+  // sometimes stop retrying, so we watch the stream ourselves: the server sends
+  // a heartbeat every 10 s; if nothing arrives for 25 s, or the page becomes
+  // visible again, or the stream errors, we reconnect. Every (re)connect starts
+  // with a full snapshot, so nothing is missed while disconnected.
+  let es = null, lastEvent = 0, retryTimer = null, attempts = 0;
+  function status(text) { $("net").textContent = text || ""; $("dot").className = text ? "" : "up"; }
   function connect() {
-    const es = new EventSource("/events?k=" + encodeURIComponent(key));
-    es.onopen = () => { $("dot").className = "up"; };
-    es.onmessage = (e) => { try { onEvent(JSON.parse(e.data)); } catch {} };
-    es.onerror = () => { $("dot").className = ""; };   // EventSource retries by itself
+    clearTimeout(retryTimer);
+    if (es) es.close();
+    status(attempts ? "reconnecting…" : "connecting…");
+    es = new EventSource("/events?k=" + encodeURIComponent(key) + "&t=" + Date.now());
+    es.onopen = () => { attempts = 0; lastEvent = Date.now(); status(""); };
+    es.onmessage = (e) => {
+      lastEvent = Date.now();
+      if (attempts) { attempts = 0; }
+      status("");
+      try { onEvent(JSON.parse(e.data)); } catch {}
+    };
+    es.onerror = () => {
+      status("reconnecting…");
+      if (es.readyState === EventSource.CLOSED) retry();   // browser gave up: we don't
+    };
   }
+  function retry() {
+    clearTimeout(retryTimer);
+    attempts++;
+    retryTimer = setTimeout(connect, Math.min(1000 * attempts, 5000));
+  }
+  setInterval(() => { if (Date.now() - lastEvent > 25000) retry(); }, 5000);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && Date.now() - lastEvent > 12000) connect();
+  });
+  window.addEventListener("online", connect);
+  window.addEventListener("pageshow", (e) => { if (e.persisted) connect(); });
 
   // Steady scrolling for reading at your own pace.
   let last = 0;
@@ -459,7 +499,7 @@ pub const PAGE: &str = r##"<!doctype html>
   $("play").onclick = () => { state.playing = !state.playing; apply(); showBar(); };
   $("slower").onclick = () => { state.speed = Math.max(5, state.speed - 5); apply(); showBar(); };
   $("faster").onclick = () => { state.speed = Math.min(400, state.speed + 5); apply(); showBar(); };
-  $("answers").onclick = () => { state.answers = !state.answers; apply(); showBar(); };
+  $("mine").onclick = () => { state.mine = !state.mine; apply(); showBar(); };
   $("mirror").onclick = () => { state.mirror = !state.mirror; apply(); showBar(); };
   $("clear").onclick = () => { feed.innerHTML = ""; items.clear(); empty.style.display = "block"; showBar(); };
   $("full").onclick = () => { (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen?.())?.catch?.(() => {}); };

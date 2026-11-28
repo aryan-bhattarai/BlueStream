@@ -87,11 +87,14 @@ then restart. The same toggles are in the tray icon's right-click menu.
 Every bluestream computer can serve a teleprompter page on port **47802**. Settings → Teleprompter
 shows its link and QR code; `bluestream-cli prompter` prints the link.
 
-- The page shows the conversation. Replies appear **word by word while they are being written**,
-  with requests shown small and answers large.
+- The page shows everything the other computer sends, large, **word by word while it is being
+  written**. What this computer sent is hidden (or shown small with **Hide mine** off).
 - **Phone controls** (tap the screen to show them): A−/A+ text size, **Follow** (keep the newest
   text in view), **▶ Scroll** (steady scrolling with adjustable speed), **Mirror** (for prompter
-  glass), **Answers only**, Clear, full screen. The screen stays awake.
+  glass), **Hide mine**, Clear, full screen. The screen stays awake.
+- **Scan once.** The link never changes (it survives app restarts). The page keeps its connection
+  alive with heartbeats and reconnects by itself when the phone wakes or the network blips,
+  catching up on anything it missed. The dot in the top-right corner is green while live.
 - The link contains a secret key. Anyone on your network who has it can read the conversation,
   so turn sharing off (**Ctrl+Alt+T**) when you don't need it.
 
