@@ -10,7 +10,8 @@
 //!
 //! Every question can be answered with a flag instead, for scripted installs:
 //! `--role main|helper --name N --peer HOST --code CODE --provider P
-//!  --base-url URL --api-key K --model M --profile browser|terminal|skip --yes`.
+//!  --base-url URL --api-key K --model M --profile browser|terminal|skip
+//!  --voice on|off --voice-provider P --voice-key K --voice-model M --yes`.
 
 use crate::agent;
 use crate::client::ApiClient;
@@ -722,6 +723,121 @@ fn terminal_profile(dir: &Path, cfg: &Config, key: Option<&str>) -> Result<(), S
     Ok(())
 }
 
+/// Voice interviews: speech-to-text for what the call plays.
+fn setup_voice(flags: &Flags, dir: &Path, cfg: &mut Config) -> Result<(), String> {
+    use crate::voice::{self, STT_PRESETS};
+    let wanted = match flags.get("voice") {
+        Some(v) => v != "off",
+        None if flags.get("voice-key").is_some() => true,
+        None if flags.yes() => false,
+        None => {
+            println!("\nVoice interviews: bluestream can listen to the call (what plays on your speakers/headphones),");
+            println!("transcribe what the interviewer says and send it to the helper — no selecting needed.");
+            println!(
+                "It only reads a copy of the sound: your microphone and the call are not touched."
+            );
+            confirm("Set up voice transcription?", true)
+        }
+    };
+    if !wanted {
+        cfg.voice.enabled = false;
+        return Ok(());
+    }
+    if !cfg!(windows) {
+        println!("Listening to calls works on Windows for now; skipping.");
+        return Ok(());
+    }
+    let preset = match flags.get("voice-provider") {
+        Some(p) => voice::stt_preset(p).ok_or(format!(
+            "unknown --voice-provider {p}: use gemini, groq, openai or custom"
+        ))?,
+        None if flags.yes() => STT_PRESETS[0],
+        None => {
+            println!("Speech-to-text service:");
+            STT_PRESETS
+                .iter()
+                .enumerate()
+                .for_each(|(i, p)| println!("  {}) {}", i + 1, p.name));
+            loop {
+                if let Some(i) = pick(&ask("Choose", "1"), STT_PRESETS.len(), 0) {
+                    break STT_PRESETS[i];
+                }
+            }
+        }
+    };
+    let mut patch = serde_json::json!({"provider": preset.id, "enabled": true});
+    if let Some(m) = flags.get("voice-model") {
+        patch["model"] = m.into();
+    }
+    if let Some(b) = flags.get("voice-base-url") {
+        patch["base_url"] = b.into();
+    } else if preset.id == "custom" && !flags.yes() {
+        patch["base_url"] = ask(
+            "Endpoint URL (OpenAI-compatible, e.g. http://localhost:8000/v1)",
+            "",
+        )
+        .into();
+    }
+    if let Some(l) = flags.get("voice-language") {
+        patch["language"] = l.into();
+    }
+    let probe = voice::patch(cfg.voice.clone(), &patch)?;
+    let saved = agent::load_key(dir, &voice::as_agent(&probe));
+    let key = match flags.get("voice-key") {
+        Some(k) => Some(k.to_owned()),
+        None => match &saved {
+            Some(k)
+                if flags.yes()
+                    || confirm(
+                        &format!(
+                            "Use the saved key for this service ({})?",
+                            agent::mask_key(k)
+                        ),
+                        true,
+                    ) =>
+            {
+                None
+            }
+            _ if flags.yes() => None,
+            _ if !agent::key_required(&voice::as_agent(&probe)) => None,
+            _ => {
+                println!(
+                    "Paste the API key for {} (not shown while you type).",
+                    preset.name
+                );
+                Some(ask_secret("API key")).filter(|k| !k.is_empty())
+            }
+        },
+    };
+    if let Some(k) = key {
+        patch["api_key"] = k.into();
+    }
+    if !flags.yes() && flags.get("voice-vocab").is_none() {
+        let v = ask(
+            "Names/terms likely to come up, comma-separated (company, tech…), or Enter to skip",
+            &cfg.voice.vocabulary,
+        );
+        patch["vocabulary"] = v.into();
+    } else if let Some(v) = flags.get("voice-vocab") {
+        patch["vocabulary"] = v.into();
+    }
+    // Saves the key and settings (and refuses to enable without a key).
+    match voice::update(dir, &patch) {
+        Ok(_) => {
+            cfg.voice = config::load(dir).voice;
+            println!(
+                "Voice is on. Toggle it any time with {}.",
+                cfg.hotkeys.voice
+            );
+        }
+        Err(e) => {
+            println!("\x1b[33mVoice not enabled: {e}\x1b[0m");
+            cfg.voice.enabled = false;
+        }
+    }
+    Ok(())
+}
+
 fn setup_main(flags: &Flags, dir: &Path, mut cfg: Config) -> Result<(), String> {
     heading("2/4  Connect to the helper computer");
     cfg.agent.enabled = false;
@@ -778,6 +894,7 @@ fn setup_main(flags: &Flags, dir: &Path, mut cfg: Config) -> Result<(), String> 
                 )
         });
     cfg.select_mode = select;
+    setup_voice(flags, dir, &mut cfg)?;
     config::save(dir, &cfg)?;
     println!("Restarting bluestream with the new settings…");
     restart_service(&cfg, dir)?;
@@ -802,6 +919,7 @@ fn setup_main(flags: &Flags, dir: &Path, mut cfg: Config) -> Result<(), String> 
         (&h.select_mode, "select mode on/off"),
         (&h.panel, "open the bluestream panel"),
         (&h.prompter, "teleprompter sharing on/off"),
+        (&h.voice, "listen to the call (voice interviews) on/off"),
     ] {
         println!("  {k:<14} {what}");
     }

@@ -31,6 +31,8 @@ pub struct Hotkeys {
     pub notify_sent: String,
     pub prompter: String,
     pub reconnect: String,
+    /// Listen to the call and send what the interviewer says.
+    pub voice: String,
 }
 
 impl Default for Hotkeys {
@@ -44,6 +46,7 @@ impl Default for Hotkeys {
             notify_sent: "Ctrl+Alt+M".into(),
             prompter: "Ctrl+Alt+T".into(),
             reconnect: "Ctrl+Alt+R".into(),
+            voice: "Ctrl+Alt+V".into(),
         }
     }
 }
@@ -82,6 +85,8 @@ pub struct Config {
     pub hotkeys: Hotkeys,
     /// The built-in answering agent (helper computer).
     pub agent: crate::agent::AgentSettings,
+    /// Voice: transcribe the call (main computer).
+    pub voice: crate::voice::VoiceSettings,
 }
 
 pub fn hostname() -> String {
@@ -185,6 +190,7 @@ impl Default for Config {
             discovery: true,
             hotkeys: Hotkeys::default(),
             agent: crate::agent::AgentSettings::default(),
+            voice: crate::voice::VoiceSettings::default(),
         }
     }
 }

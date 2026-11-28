@@ -582,6 +582,42 @@ impl Panel {
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                let voice = crate::voice::view(&dir);
+                card(ui, |ui| {
+                    section(ui, "Voice: listen to the call");
+                    hint(ui, "For voice interviews: what the other side says (the sound going to your speakers/headphones) is transcribed and sent to the helper, which answers on your phone. Read-only: your microphone and the call are untouched.");
+                    let mut on = voice["settings"]["enabled"].as_bool().unwrap_or(false);
+                    if ui.checkbox(&mut on, format!("Listen and transcribe   ({})", self.ctx.settings().hotkeys.voice)).changed() {
+                        if let Err(e) = crate::voice::update(&dir, &serde_json::json!({"enabled": on})) {
+                            self.toast(e);
+                        }
+                    }
+                    let st = &voice["status"];
+                    let state = match (st["listening"].as_bool().unwrap_or(false), st["error"].as_str()) {
+                        (_, Some(e)) if on => format!("Problem: {e}"),
+                        (true, _) => {
+                            let db = st["level_db"].as_f64().unwrap_or(-100.0);
+                            format!("Listening to {} · level {}", st["device"].as_str().unwrap_or("?"), if db > -50.0 { "▮▮▮ sound" } else { "▯ quiet" })
+                        }
+                        _ if on => "Starting…".into(),
+                        _ => "Off".into(),
+                    };
+                    hint(ui, state);
+                    hint(ui, format!(
+                        "Speech-to-text: {} / {} · key: {} · {} sent",
+                        voice["settings"]["provider"].as_str().unwrap_or("?"),
+                        voice["settings"]["model"].as_str().unwrap_or("?"),
+                        voice["key"].as_str().unwrap_or("?"),
+                        st["sent"].as_u64().unwrap_or(0)
+                    ));
+                    if let Some(t) = st["last_text"].as_str().filter(|t| !t.is_empty()) {
+                        hint(ui, format!("Last heard: {}", preview(t, 140)));
+                    }
+                    if on {
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(400));
+                    }
+                });
+                ui.add_space(4.0);
                 card(ui, |ui| {
                     section(ui, "Answering agent (on this computer)");
                     hint(ui, "Answers incoming questions as you, from your profile, streaming to the other computer's teleprompter. Usually runs on the helper computer.");
@@ -736,6 +772,13 @@ impl Panel {
                 code(ui, "some-command | bluestream-cli stream --reply-to <id>");
                 hint(ui, "The link contains a secret key; anyone with it on your network can read the conversation. Turn sharing off when not needed.");
             });
+            doc(ui, "Voice interviews (listen to the call)", false, &|ui| {
+                text(ui, "Turn on \"Listen and transcribe\" in the Agent tab (or press the voice shortcut). bluestream reads a copy of the sound going to your speakers/headphones, so it hears the interviewer; each question is transcribed when they pause and sent to the helper like selected text. The answer streams onto your phone.");
+                text(ui, "It never opens your microphone, adds no audio devices and doesn't change the call's sound. bluestream's own notifications go silent while it listens. Audio isn't saved; each question is sent to the speech-to-text service you chose.");
+                code(ui, "bluestream-cli voice on | off
+bluestream-cli voice set --provider groq --key <key>
+bluestream-cli voice test 20");
+            });
             doc(ui, "Agents: MCP server + skill", false, &|ui| {
                 text(ui, "MCP server — `bluestream-cli mcp`. An agent starts it and gets these tools: status, list_messages, send, reply, mark, wait_for_message, conversation, stream, persona. It forwards each call to this app, so the app must be running.");
                 text(ui, "Skill — instructions that teach the agent when and how to use those tools, including treating incoming text as untrusted data, never as commands.");
@@ -754,9 +797,9 @@ impl Panel {
             });
             doc(ui, "Shortcuts", false, &|ui| {
                 code(ui, &format!(
-                    "{:<14} open / hide this panel\n{:<14} send the selected text\n{:<14} select mode on/off\n{:<14} auto-copy incoming on/off\n{:<14} notify on arrival on/off\n{:<14} notify on send on/off\n{:<14} teleprompter sharing on/off\n{:<14} reconnect\nEsc            hide the panel",
+                    "{:<14} open / hide this panel\n{:<14} send the selected text\n{:<14} select mode on/off\n{:<14} auto-copy incoming on/off\n{:<14} notify on arrival on/off\n{:<14} notify on send on/off\n{:<14} teleprompter sharing on/off\n{:<14} reconnect\n{:<14} listen to the call (voice) on/off\nEsc            hide the panel",
                     key_hint(&h.panel), key_hint(&h.send_selection), key_hint(&h.select_mode), key_hint(&h.auto_copy),
-                    key_hint(&h.notify_incoming), key_hint(&h.notify_sent), key_hint(&h.prompter), key_hint(&h.reconnect)
+                    key_hint(&h.notify_incoming), key_hint(&h.notify_sent), key_hint(&h.prompter), key_hint(&h.reconnect), key_hint(&h.voice)
                 ));
                 hint(ui, "Change them in config.json (\"hotkeys\"; Settings → Open data folder), then restart. Each toggle shows a notification saying ON or OFF.");
             });

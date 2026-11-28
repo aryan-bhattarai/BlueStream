@@ -17,6 +17,7 @@ pub mod png;
 pub mod prompter;
 pub mod service;
 pub mod setup;
+pub mod voice;
 
 #[cfg(windows)]
 pub mod gui;

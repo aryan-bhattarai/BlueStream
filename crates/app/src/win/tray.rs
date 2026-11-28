@@ -17,8 +17,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_F1,
 };
 use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
@@ -38,6 +38,7 @@ pub enum TrayEvent {
     ToggleNotifySent,
     TogglePrompter,
     OpenPrompter,
+    ToggleVoice,
     Reconnect,
     SendSelection,
     Quit,
@@ -53,13 +54,14 @@ pub struct TrayView {
     pub notify_incoming: bool,
     pub notify_sent: bool,
     pub prompter: bool,
+    pub voice: bool,
 }
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_REFRESH: u32 = WM_APP + 2;
 const WM_BALLOON: u32 = WM_APP + 3;
 /// Menu entries: (id, event).
-const MENU: [(usize, TrayEvent); 9] = [
+const MENU: [(usize, TrayEvent); 10] = [
     (1, TrayEvent::ShowPopup),
     (2, TrayEvent::ToggleSelectMode),
     (3, TrayEvent::ToggleAutoCopy),
@@ -69,6 +71,7 @@ const MENU: [(usize, TrayEvent); 9] = [
     (7, TrayEvent::OpenPrompter),
     (8, TrayEvent::Reconnect),
     (9, TrayEvent::Quit),
+    (10, TrayEvent::ToggleVoice),
 ];
 
 /// Pure: Win32 modifier flags + virtual key for a parsed shortcut.
@@ -248,7 +251,12 @@ fn show_balloon(hwnd: HWND) {
     };
     let mut nid = icon_data(hwnd);
     nid.uFlags = NIF_INFO;
-    nid.dwInfoFlags = NIIF_INFO;
+    // While listening to a call, our own chime would be heard (and transcribed).
+    nid.dwInfoFlags = if crate::voice::current_status().listening {
+        NIIF_INFO | NIIF_NOSOUND
+    } else {
+        NIIF_INFO
+    };
     fill_wide(&mut nid.szInfoTitle, &title);
     fill_wide(&mut nid.szInfo, &body);
     // SAFETY: valid nid for an icon we added.
@@ -307,6 +315,12 @@ fn show_menu(hwnd: HWND) {
             TrayEvent::TogglePrompter,
         )),
         Some(item(7, None, "Open teleprompter", TrayEvent::OpenPrompter)),
+        Some(item(
+            10,
+            Some(view.voice),
+            "Listen to the call (transcribe voice)",
+            TrayEvent::ToggleVoice,
+        )),
         Some(item(8, None, "Reconnect", TrayEvent::Reconnect)),
         None,
         Some(item(9, None, "Quit bluestream", TrayEvent::Quit)),

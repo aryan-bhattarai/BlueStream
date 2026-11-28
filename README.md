@@ -8,11 +8,14 @@ The helper computer can run a built-in **answering agent** that replies in your 
 with **any AI provider**: Claude, Gemini, OpenAI, Qwen, OpenRouter, Groq, DeepSeek, local Ollama,
 or any OpenAI-compatible endpoint, using whatever model you choose.
 
+For **voice interviews**, the main computer can listen to the call. It transcribes what the
+interviewer says and sends it on automatically, without you selecting anything.
+
 Design and rationale: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 **Contents:** [Quick start](#quick-start-two-computers-one-command-each) ·
 [Setup wizard](#the-setup-wizard) · [Answering agent](#the-answering-agent) ·
-[AI providers & models](#ai-providers-and-models) · [Your profile](#your-profile-the-knowledge-base) ·
+[AI providers & models](#ai-providers-and-models) · [Voice interviews](#voice-interviews-listen-to-the-call) · [Your profile](#your-profile-the-knowledge-base) ·
 [Using it](#using-it-day-to-day) · [Teleprompter](#phone-teleprompter) ·
 [Command reference](#command-reference) · [Agents / MCP](#agents-mcp-and-the-local-api) ·
 [Network](#network-ports-and-security) · [Files](#where-things-are-stored) ·
@@ -90,8 +93,10 @@ voice, and the answer streams onto your phone word by word.
 4. **Profile** (helper only): open the form in a browser, answer questions in the terminal, or
    skip.
 
-On the **main computer** it also turns on the phone teleprompter and prints a **QR code**. Scan
-it once; the link never changes.
+On the **main computer** it also:
+- turns on the phone teleprompter and prints a **QR code** (scan it once; the link never changes);
+- offers to set up **voice transcription** for voice interviews, with a speech-to-text service,
+  its key, and names/terms likely to come up.
 
 Every question can be answered with a flag instead, for scripted or unattended setups:
 
@@ -109,6 +114,13 @@ Every question can be answered with a flag instead, for scripted or unattended s
 | `--profile` | `browser` · `terminal` · `skip` |
 | `--prompter` | `on` · `off` |
 | `--select-mode` | (main) turn select mode on |
+| `--voice` | (main) `on` · `off`: listen to the call |
+| `--voice-provider` | `gemini` · `groq` · `openai` · `custom` (speech-to-text) |
+| `--voice-key` | the speech-to-text service's API key |
+| `--voice-model` | e.g. `gemini-3.1-flash-lite`, `whisper-large-v3-turbo`, `gpt-4o-transcribe` |
+| `--voice-base-url` | endpoint for `custom` (e.g. a local Whisper server) |
+| `--voice-language` | spoken language, e.g. `en` (default: detect) |
+| `--voice-vocab` | names/terms likely to come up, comma-separated |
 | `--yes` | accept every default, ask nothing |
 
 Examples:
@@ -126,6 +138,10 @@ bluestream-cli setup --role helper --provider ollama --model llama3.3
 
 # Main computer
 bluestream-cli setup --role main --peer 192.168.1.20 --code ABCD-EFGH --yes
+
+# Main computer with voice interviews (Gemini speech-to-text)
+bluestream-cli setup --role main --peer 192.168.1.20 --code ABCD-EFGH \
+  --voice on --voice-provider gemini --voice-key "$GEMINI_API_KEY" --voice-vocab "Kafka, PostgreSQL" --yes
 ```
 
 ## The answering agent
@@ -187,6 +203,67 @@ Notes:
   Anthropic answers use prompt caching for speed and cost.
 - **Switch later:** run `bluestream-cli profile` (form) or `bluestream-cli setup` again. The
   running app picks up the change for the next question.
+
+## Voice interviews (listen to the call)
+
+When the interview happens by voice (a person or an AI interviewer talking), the **main
+computer** can listen to the call:
+1. It hears the interviewer: what plays on your speakers or headphones.
+2. It cuts the audio into questions at each pause.
+3. It transcribes each question.
+4. It sends the text to the helper, exactly like selected text.
+
+The helper's agent answers, and the answer streams onto your phone as usual.
+
+```sh
+bluestream-cli voice set --provider gemini --key "$GEMINI_API_KEY"   # once
+bluestream-cli voice on            # or Ctrl+Alt+V, the Agent tab, or the tray menu
+bluestream-cli voice test 20       # check: prints what it hears for 20 s, sends nothing
+bluestream-cli voice off
+```
+
+**How it stays out of the way:**
+- **It hears only the other side.** It reads a copy of the output mix through Windows'
+  shared-mode loopback capture.
+- **Your microphone is never opened.** Your own voice isn't picked up or sent.
+- **Nothing in the call changes.** It adds no virtual audio devices, needs no driver, and leaves
+  the call app's settings and sound untouched.
+- **bluestream stays quiet:** its own notifications go silent while it listens, so their chime
+  doesn't land in the transcript.
+- **Headphones are followed:** if you plug them in or change the default output device, it
+  switches over within a few seconds. To pin one device, use `--device`.
+- **Audio isn't stored.** Each question's audio is sent once to the speech-to-text service you
+  chose, and only the text continues.
+
+**Accuracy:**
+- **Choice of service:** the presets are strong speech models.
+- **Clean input:** questions are cut at natural pauses, quiet audio is normalised, and the
+  previous sentence is passed along as context.
+- **Vocabulary:** add names and terms that will come up (`--vocab "Northwind, Kafka, gRPC"`), so
+  they're spelled right.
+- **Language:** set it if you know it (`--language en`).
+- **Filtering:** empty or non-speech results (music, "thank you" on silence) are dropped.
+
+| Speech-to-text (`--provider`) | Default model | Key | Notes |
+|---|---|---|---|
+| `gemini` | `gemini-3.1-flash-lite` | the same Google AI Studio key as the agent | very accurate; about 2–3 s per question |
+| `groq` | `whisper-large-v3-turbo` | console.groq.com | Whisper, very fast |
+| `openai` | `gpt-4o-transcribe` (or `whisper-1`) | platform.openai.com | very accurate |
+| `custom` + `--base-url` | `whisper-1` | if needed | any OpenAI-compatible `/audio/transcriptions` server, e.g. a local Whisper server |
+
+Tuning:
+- **`--pause MS`** is the silence that ends a question; the default is 1000 ms. Raise it (e.g.
+  1500) if the interviewer pauses mid-question and questions get split; lower it for snappier
+  answers.
+- **`bluestream-cli voice devices`** lists the outputs you can pin with `--device "<name>"`.
+
+Status, including the live input level and the last thing heard, is shown by
+`bluestream-cli voice` and the **Voice** card in the Agent tab.
+
+Listening to calls currently works on **Windows**.
+
+> Recording or transcribing a call can require the other people's consent where you live.
+> Check the rules before you use it.
 
 ## Your profile (the knowledge base)
 
@@ -257,6 +334,7 @@ The tray icon's colour shows the connection:
 | **Ctrl+Alt+M** | notification when text is sent on/off |
 | **Ctrl+Alt+T** | phone teleprompter sharing on/off |
 | **Ctrl+Alt+R** | reconnect |
+| **Ctrl+Alt+V** | listen to the call (voice transcription) on/off |
 
 Each toggle pops up a notification saying ON or OFF. The same toggles are in the tray icon's
 right-click menu.
@@ -358,6 +436,35 @@ bluestream-cli wait --reply-to "$id" --timeout 30
 
 # Stream any program's output live to the other side (and its phone teleprompter):
 claude -p "Explain CAP theorem in two sentences" | bluestream-cli stream --reply-to "$id"
+```
+
+### Voice (listen to the call)
+
+| Command | What it does |
+|---|---|
+| `bluestream-cli voice` | Voice status: on/off, the device being listened to, the speech-to-text service and model, key (masked), language, pause, the last thing heard, any problem. |
+| `bluestream-cli voice on` · `off` | Start / stop listening to the call. Each question heard is transcribed and sent to the other computer. |
+| `bluestream-cli voice set [options]` | Change settings. The options are listed below; any combination works. |
+| `bluestream-cli voice devices` | Speakers/headphones that can be listened to. |
+| `bluestream-cli voice test [SECS]` | Listen here for SECS seconds (default 20) and print each transcribed question with timings. **Nothing is sent.** Good for checking accuracy before an interview. |
+
+`voice set` options:
+
+| Option | Meaning |
+|---|---|
+| `--provider gemini\|groq\|openai\|custom` | speech-to-text service |
+| `--key K` | its API key (stored per service, like the agent's) |
+| `--model M` | model id |
+| `--base-url URL` | endpoint (for `custom`, or to override) |
+| `--language en` | spoken language (`""` = detect) |
+| `--pause MS` | silence that ends a question (300–5000, default 1000) |
+| `--vocab "a, b, c"` | names/terms to spell right |
+| `--device "NAME"` | listen to this output (`""` = Windows default, following changes) |
+
+```sh
+bluestream-cli voice set --provider groq --key "$GROQ_API_KEY" --language en --pause 1200
+bluestream-cli voice set --vocab "Northwind, Kafka, PostgreSQL, gRPC"
+bluestream-cli voice set --device "Headphones (USB Audio)"
 ```
 
 ### Teleprompter
@@ -488,6 +595,9 @@ responses are JSON.
 | POST | `/v1/kb` `{profile?, cv?}` | save profile fields and/or CV text |
 | POST | `/v1/kb/cv?name=cv.pdf` (raw file body) | upload a CV (PDF, .txt, .md) |
 | GET | `/v1/kb/context` | instructions + knowledge base (for external agents) |
+| GET | `/v1/voice` | voice settings and live status (listening, device, level, last text, errors) |
+| POST | `/v1/voice` `{enabled?, provider?, base_url?, model?, language?, pause_ms?, vocabulary?, device?, api_key?}` | change voice settings |
+| GET | `/v1/voice/devices` | output devices that can be listened to |
 | POST | `/v1/ui/show?tab=receive\|send\|agent\|docs\|settings` | Windows: open the panel |
 | POST | `/v1/ui/screenshot` `{path}` | Windows: save a PNG of the panel |
 | GET | `/kb?k=<token>` | the profile form (browser page) |
@@ -561,13 +671,19 @@ then restart bluestream.
 | `api_port` | local API port (47800) |
 | `prompter_enabled`, `prompter_port`, `prompter_key` | teleprompter on/off, port (47802), viewer key (random; change it to invalidate old links) |
 | `discovery` | announce and find computers on the network (true) |
-| `hotkeys` | `panel`, `send_selection`, `select_mode`, `auto_copy`, `notify_incoming`, `notify_sent`, `prompter`, `reconnect`, e.g. `"Ctrl+Alt+B"`; `""` disables one |
+| `hotkeys` | `panel`, `send_selection`, `select_mode`, `auto_copy`, `notify_incoming`, `notify_sent`, `prompter`, `reconnect`, `voice`, e.g. `"Ctrl+Alt+B"`; `""` disables one |
 | `agent.enabled` | answer incoming questions (false) |
 | `agent.provider` | `anthropic`, `gemini` or `openai` (any OpenAI-compatible endpoint) |
 | `agent.base_url` | endpoint; empty = the provider's default |
 | `agent.model` | model id |
 | `agent.effort` | `low` (fastest), `medium` or `high` |
 | `agent.history_turns` | previous Q&A pairs sent along for context (6) |
+| `voice.enabled` | listen to the call (false) |
+| `voice.provider`, `voice.base_url`, `voice.model` | speech-to-text service: `gemini` or `openai` (OpenAI-compatible), endpoint, model |
+| `voice.language` | spoken language code; empty = detect |
+| `voice.pause_ms` | silence that ends a question (1000) |
+| `voice.vocabulary` | names/terms to spell right |
+| `voice.device` | output device to listen to; empty = Windows default |
 
 ### Environment variables
 
@@ -592,6 +708,9 @@ then restart bluestream.
 | ⚠ *rate limited* / *API error 503* | The provider is busy (retried automatically). Try again, or choose a lighter or faster model. |
 | Answers are slow | Choose a faster model (e.g. `gemini-3.1-flash-lite`, `claude-haiku-5-5`, a Groq model) and **Fastest** speed. |
 | Answers invent things about you | Add more detail to your profile and list what to avoid under *Do NOT mention*. |
+| Voice: nothing is sent | Run `bluestream-cli voice`: is it listening, and does the level move when the interviewer talks? Is the call playing on the device it's listening to? Pin it with `voice set --device`. Check with `voice test`. |
+| Voice: questions are split in two | The interviewer pauses mid-sentence. Raise the pause, e.g. `voice set --pause 1500`. |
+| Voice: names spelled wrong | `voice set --vocab "Company, Product, Tech"`, and set `--language`. |
 | Nothing on the phone | Teleprompter on (`Ctrl+Alt+T`)? Phone on the same Wi-Fi? Reload the page; the dot turns green when live. |
 | `install.sh`: permission denied | Run `bash scripts/install.sh`. |
 | Linux build fails: no C compiler | `sudo dnf install gcc` (Fedora), `sudo apt install build-essential` (Ubuntu), then rerun. |
@@ -617,4 +736,4 @@ cargo zigbuild --release -p bluestream --target x86_64-unknown-linux-gnu.2.35
 |---|---|
 | `crates/core` | pure functional core: protocol, lifecycle, store, engine (incl. streaming), select-mode rules |
 | `crates/transport` | WebSocket link with pairing-code auth, LAN discovery |
-| `crates/app` | service, HTTP API, MCP, CLI, teleprompter, answering agent (Claude / Gemini / OpenAI-compatible), and on Windows the tray, panel, hotkeys and select mode |
+| `crates/app` | service, HTTP API, MCP, CLI, teleprompter, answering agent (Claude / Gemini / OpenAI-compatible), voice transcription, and on Windows the tray, panel, hotkeys and select mode |

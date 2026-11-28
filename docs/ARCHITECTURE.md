@@ -186,6 +186,26 @@ On the helper computer, `agent::start` subscribes to incoming requests and answe
    teleprompter; `stream_finish` then delivers the reliable final reply.
 5. On a failure it sends a notification instead, so the user sees why nothing came.
 
+## 8c. Voice transcription
+
+On the main computer, `voice::start` listens while `voice.enabled` is on:
+
+1. **Capture** with WASAPI shared-mode loopback on the output device.
+   - Windows converts the audio to 16 kHz mono float.
+   - Buffers flagged silent are replaced with zeros, because their contents are undefined.
+   - The microphone is never opened, and the call is not affected.
+2. **Segment** (pure `Segmenter`):
+   - 20 ms frames, voice activity detection against an adaptive noise floor;
+   - 300 ms pre-roll; an utterance ends after `pause_ms` of silence, and is cut at 40 s at most;
+   - utterances with under 300 ms of speech are dropped.
+3. **Transcribe** each utterance on a worker thread:
+   - Gemini `generateContent` with inline WAV, or an OpenAI-compatible `/audio/transcriptions`
+     request (multipart);
+   - vocabulary and the previous sentence are passed as context, and overloads are retried.
+4. **Clean** the transcript (pure `clean` drops empty, non-speech and hallucinated results),
+   then submit it as a normal request with metadata `source=voice`. The answering agent on the
+   helper handles it from there.
+
 ## 9. Layout
 
 ```
@@ -206,6 +226,7 @@ scripts/          install.ps1 (Windows), install.sh (Linux/macOS)
 | Local API, CLI, MCP server, skill | ✅ |
 | Phone teleprompter | ✅ |
 | Answering agent (Claude, Gemini, OpenAI-compatible; knowledge base, setup wizard, installers) | ✅ |
+| Voice interviews: loopback transcription (Windows) | ✅ |
 | Encryption (TLS or Noise keyed by the pairing code) | next |
 | Desktop UI on Linux/macOS, signed installers | later |
 

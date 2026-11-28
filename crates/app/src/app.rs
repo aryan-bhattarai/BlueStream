@@ -170,6 +170,8 @@ fn start_common(dir: &Path, cfg: &Config) -> (Common, Option<String>) {
         let settings: crate::agent::SettingsFn = Arc::new(move || config::load(&cfg_dir).agent);
         crate::agent::start(service.clone(), dir.to_path_buf(), settings);
     }
+    // Voice: listens to the call while enabled (also re-read from disk).
+    crate::voice::start(service.clone(), dir.to_path_buf());
     let common = Common {
         service,
         hub,
@@ -378,7 +380,9 @@ mod desktop {
                 let mut guard = self.settings.lock().map_err(|_| "settings lock poisoned")?;
                 f(&mut guard);
                 // Agent settings are edited on disk (form/API/setup): keep them.
-                guard.agent = config::load(&self.common.dir).agent;
+                let disk = config::load(&self.common.dir);
+                guard.agent = disk.agent;
+                guard.voice = disk.voice;
                 guard.clone()
             };
             self.refresh_tray(&self.service.snapshot());
@@ -459,8 +463,15 @@ mod desktop {
                     notify_incoming: cfg.notify_incoming,
                     notify_sent: cfg.notify_sent,
                     prompter: cfg.prompter_enabled,
+                    voice: config::load(&self.common.dir).voice.enabled,
                 });
             }
+        }
+
+        /// Turn listening to the call on/off.
+        pub fn set_voice(&self, on: bool) -> Result<(), String> {
+            crate::voice::update(&self.common.dir, &json!({"enabled": on}))?;
+            self.update_settings(|_| {})
         }
 
         fn on_incoming(&self, records: &[Record]) {
@@ -534,6 +545,21 @@ mod desktop {
                     self.repaint();
                 }
                 TrayEvent::OpenPrompter => self.open_prompter(),
+                TrayEvent::ToggleVoice => {
+                    let on = !config::load(&self.common.dir).voice.enabled;
+                    match self.set_voice(on) {
+                        Ok(()) => self.toast(
+                            &format!("Listening to the call: {}", if on { "ON" } else { "OFF" }),
+                            if on {
+                                "What the other side says is transcribed and sent."
+                            } else {
+                                "bluestream"
+                            },
+                        ),
+                        Err(e) => self.toast("Voice could not start", &e),
+                    }
+                    self.repaint();
+                }
                 TrayEvent::Reconnect => {
                     self.service.drop_link();
                     self.toast("Reconnecting…", "bluestream");
@@ -662,6 +688,7 @@ mod desktop {
             (TrayEvent::ToggleNotifySent, &h.notify_sent),
             (TrayEvent::TogglePrompter, &h.prompter),
             (TrayEvent::Reconnect, &h.reconnect),
+            (TrayEvent::ToggleVoice, &h.voice),
         ];
         wanted
             .iter()
@@ -761,6 +788,7 @@ mod desktop {
             notify_incoming: cfg.notify_incoming,
             notify_sent: cfg.notify_sent,
             prompter: cfg.prompter_enabled,
+            voice: cfg.voice.enabled,
         };
         let _ = ctx.tray.set(tray::start(initial, bindings, tray_tx));
         {
@@ -862,7 +890,7 @@ mod desktop {
         #[test]
         fn default_hotkeys_all_bind() {
             let (ok, bad) = hotkey_bindings(&Config::default());
-            assert_eq!(ok.len(), 8);
+            assert_eq!(ok.len(), 9);
             assert!(bad.is_empty());
             let mut cfg = Config::default();
             cfg.hotkeys.prompter = String::new();
@@ -870,7 +898,7 @@ mod desktop {
             let (ok, bad) = hotkey_bindings(&cfg);
             assert_eq!(
                 (ok.len(), bad.len()),
-                (6, 1),
+                (7, 1),
                 "empty = disabled, invalid = reported"
             );
         }

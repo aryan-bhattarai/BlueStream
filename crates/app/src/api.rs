@@ -249,6 +249,9 @@ fn handle(
         if let Some(answer) = crate::kb_api::handle(dir, method, &segments, qs, raw) {
             return answer;
         }
+        if let Some(answer) = crate::voice::handle(dir, method, &segments, raw) {
+            return answer;
+        }
     }
     let body_text = String::from_utf8_lossy(raw);
     let body: &str = &body_text;

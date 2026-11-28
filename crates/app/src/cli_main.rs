@@ -26,6 +26,13 @@ USAGE:
   bluestream-cli setup                  first-run wizard: pairing, agent, your profile
   bluestream-cli profile                open the profile (knowledge base) form
   bluestream-cli agent [on|off]         answering agent status / switch it on or off
+  bluestream-cli voice [on|off]         listen to the call: transcribe what's said and send it
+  bluestream-cli voice set [--provider gemini|groq|openai|custom] [--key K] [--model M]
+                       [--base-url URL] [--language en] [--pause MS] [--vocab \"terms\"]
+                       [--device NAME]
+  bluestream-cli voice devices          speakers/headphones that can be listened to
+  bluestream-cli voice test [SECS]      listen here for SECS (default 20) and print what's
+                                        heard, without sending anything
   bluestream-cli mcp                    run as an MCP server on stdio (for AI agents)
   bluestream-cli setup-agent            install the agent skill + register with Claude Code
   bluestream-cli skill                  print the agent skill (for other agent frameworks)
@@ -123,6 +130,7 @@ fn run(args: &[String]) -> Result<(), String> {
             println!("Knowledge: {}", v["knowledge"].as_str().unwrap_or("?"));
             Ok(())
         }
+        Some(("voice", rest)) => voice(rest),
         Some(("setup-agent", _)) => {
             bluestream::agents::setup_all()
                 .iter()
@@ -272,6 +280,105 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+fn print_voice(v: &Value) {
+    let s = &v["settings"];
+    let st = &v["status"];
+    println!(
+        "Voice:      {}{}",
+        if s["enabled"].as_bool().unwrap_or(false) {
+            "on"
+        } else {
+            "off"
+        },
+        if s["enabled"].as_bool().unwrap_or(false) && st["listening"].as_bool().unwrap_or(false) {
+            format!(" — listening to {}", st["device"].as_str().unwrap_or("?"))
+        } else {
+            String::new()
+        }
+    );
+    println!(
+        "Speech-to-text: {} · {} · model {}",
+        s["provider"].as_str().unwrap_or("?"),
+        v["base_url"].as_str().unwrap_or("?"),
+        s["model"].as_str().unwrap_or("?")
+    );
+    println!("API key:    {}", v["key"].as_str().unwrap_or("?"));
+    println!(
+        "Language:   {} · pause that ends a question: {} ms · device: {}",
+        match s["language"].as_str() {
+            Some("") | None => "auto",
+            Some(l) => l,
+        },
+        s["pause_ms"],
+        match s["device"].as_str() {
+            Some("") | None => "Windows default",
+            Some(d) => d,
+        }
+    );
+    if let Some(e) = st["error"].as_str() {
+        println!("Problem:    {e}");
+    }
+    if st["sent"].as_u64().unwrap_or(0) > 0 {
+        println!(
+            "Sent:       {} · last: {}",
+            st["sent"],
+            st["last_text"].as_str().unwrap_or("")
+        );
+    }
+    if !v["supported"].as_bool().unwrap_or(false) {
+        println!("(Listening to calls works on Windows for now.)");
+    }
+}
+
+fn voice(rest: &[String]) -> Result<(), String> {
+    let api = ApiClient::from_local_install;
+    match rest.first().map(String::as_str) {
+        Some("on") => print_voice(&api()?.post("/v1/voice", &json!({"enabled": true}))?),
+        Some("off") => print_voice(&api()?.post("/v1/voice", &json!({"enabled": false}))?),
+        Some("devices") => {
+            let d = api()?.get("/v1/voice/devices")?;
+            d["devices"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .for_each(|n| println!("{}", n.as_str().unwrap_or("?")));
+        }
+        Some("test") => {
+            let secs = rest.get(1).and_then(|s| s.parse().ok()).unwrap_or(20);
+            bluestream::voice::test(&bluestream::config::config_dir(), secs, |l| println!("{l}"))?;
+        }
+        Some("set") => {
+            let mut patch = serde_json::Map::new();
+            let pairs = [
+                ("--provider", "provider"),
+                ("--key", "api_key"),
+                ("--model", "model"),
+                ("--base-url", "base_url"),
+                ("--language", "language"),
+                ("--vocab", "vocabulary"),
+                ("--device", "device"),
+            ];
+            for (f, k) in pairs {
+                if let Some(v) = flag(rest, f) {
+                    patch.insert(k.into(), json!(v));
+                }
+            }
+            if let Some(ms) = flag(rest, "--pause") {
+                patch.insert(
+                    "pause_ms".into(),
+                    json!(ms
+                        .parse::<u64>()
+                        .map_err(|_| "--pause takes milliseconds")?),
+                );
+            }
+            print_voice(&api()?.post("/v1/voice", &Value::Object(patch))?);
+        }
+        _ => print_voice(&api()?.get("/v1/voice")?),
+    }
+    Ok(())
 }
 
 fn main() {
