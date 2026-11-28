@@ -194,6 +194,8 @@ On the main computer, `voice::start` listens while `voice.enabled` is on:
    - Windows converts the audio to 16 kHz mono float.
    - Buffers flagged silent are replaced with zeros, because their contents are undefined.
    - The microphone is never opened, and the call is not affected.
+   - With no device pinned it taps the default output and, if different, the default output
+     for calls (Bluetooth hands-free), and mixes them (`mix`, pure).
 2. **Segment** (pure `Segmenter`):
    - 20 ms frames, voice activity detection against an adaptive noise floor;
    - 300 ms pre-roll; an utterance ends after `pause_ms` of silence, and is cut at 40 s at most;

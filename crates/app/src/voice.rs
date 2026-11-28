@@ -643,8 +643,32 @@ pub fn devices() -> Result<Vec<String>, String> {
     Err("listening to calls is available on Windows for now".into())
 }
 
-/// Mono 16 kHz audio chunks from an output device (loopback), until `stop`
-/// is set. Returns the name of the device it's listening to.
+/// Pure: mix several streams sample by sample (the shorter ones count as silence).
+pub fn mix(streams: &[Vec<f32>]) -> Vec<f32> {
+    match streams {
+        [] => Vec::new(),
+        [one] => one.clone(),
+        _ => {
+            let n = streams.iter().map(Vec::len).max().unwrap_or(0);
+            (0..n)
+                .map(|i| {
+                    streams
+                        .iter()
+                        .filter_map(|s| s.get(i))
+                        .sum::<f32>()
+                        .clamp(-1.0, 1.0)
+                })
+                .collect()
+        }
+    }
+}
+
+/// Mono 16 kHz audio chunks from output devices (loopback), until `stop` is set.
+/// Returns the name of what it's listening to.
+///
+/// With no device chosen it follows Windows' default output, and also its default output for
+/// calls when that is a different device: some Bluetooth earbuds switch to a separate
+/// "Headset (Hands-Free)" output while a call uses their microphone.
 #[cfg(windows)]
 pub fn capture(
     device: &str,
@@ -652,107 +676,148 @@ pub fn capture(
     stop: Arc<AtomicBool>,
 ) -> Result<String, String> {
     use std::collections::VecDeque;
-    use wasapi::{Device, DeviceCollection, Direction, SampleType, StreamMode, WaveFormat};
+    use wasapi::{Device, DeviceCollection, Direction, Role, SampleType, StreamMode, WaveFormat};
+    struct Tap {
+        name: String,
+        client: wasapi::AudioClient,
+        capture: wasapi::AudioCaptureClient,
+        bytes: VecDeque<u8>,
+    }
     let (ready_tx, ready_rx) = channel::<Result<String, String>>();
     let wanted = device.to_owned();
     thread::spawn(move || {
         let _ = wasapi::initialize_mta();
-        let find = |name: &str| -> Option<Device> {
+        // The devices to listen to.
+        let targets = |name: &str| -> Vec<Device> {
             if name.is_empty() {
-                wasapi::get_default_device(&Direction::Render).ok()
-            } else {
-                let list = DeviceCollection::new(&Direction::Render).ok()?;
-                (&list)
-                    .into_iter()
-                    .filter_map(Result::ok)
-                    .find(|d| d.get_friendlyname().is_ok_and(|n| n == name))
-            }
-        };
-        let setup =
-            || -> Result<(String, wasapi::AudioClient, wasapi::AudioCaptureClient), String> {
-                let dev = find(&wanted).ok_or_else(|| {
-                    if wanted.is_empty() {
-                        "no speakers/headphones found".to_owned()
-                    } else {
-                        format!("output device {wanted:?} not found")
+                let mut out: Vec<Device> = Vec::new();
+                for role in [Role::Console, Role::Communications] {
+                    if let Ok(d) = wasapi::get_default_device_for_role(&Direction::Render, &role) {
+                        let id = d.get_id().unwrap_or_default();
+                        if !out.iter().any(|o| o.get_id().unwrap_or_default() == id) {
+                            out.push(d);
+                        }
                     }
-                })?;
-                let name = dev.get_friendlyname().unwrap_or_else(|_| "speakers".into());
-                let mut client = dev.get_iaudioclient().map_err(|e| e.to_string())?;
-                // Ask Windows for 16 kHz mono float: its own high-quality resampler does the work.
-                let format = WaveFormat::new(32, 32, &SampleType::Float, RATE as usize, 1, None);
-                let mode = StreamMode::PollingShared {
-                    autoconvert: true,
-                    buffer_duration_hns: 2_000_000,
-                };
-                // A capture stream on a render device = shared-mode loopback (read-only).
-                client
-                    .initialize_client(&format, &Direction::Capture, &mode)
-                    .map_err(|e| e.to_string())?;
-                let capture = client.get_audiocaptureclient().map_err(|e| e.to_string())?;
-                client.start_stream().map_err(|e| e.to_string())?;
-                Ok((name, client, capture))
-            };
-        let (name, client, capture) = match setup() {
-            Ok(x) => x,
-            Err(e) => {
-                let _ = ready_tx.send(Err(e));
-                return;
+                }
+                out
+            } else {
+                DeviceCollection::new(&Direction::Render)
+                    .ok()
+                    .and_then(|list| {
+                        (&list)
+                            .into_iter()
+                            .filter_map(Result::ok)
+                            .find(|d| d.get_friendlyname().is_ok_and(|n| n == name))
+                    })
+                    .into_iter()
+                    .collect()
             }
         };
-        let _ = ready_tx.send(Ok(name.clone()));
+        let ids = |devs: &[Device]| -> Vec<String> {
+            devs.iter()
+                .map(|d| d.get_id().unwrap_or_default())
+                .collect()
+        };
+        let open = |dev: &Device| -> Result<Tap, String> {
+            let name = dev.get_friendlyname().unwrap_or_else(|_| "speakers".into());
+            let mut client = dev.get_iaudioclient().map_err(|e| e.to_string())?;
+            // Ask Windows for 16 kHz mono float: its own high-quality resampler does the work.
+            let format = WaveFormat::new(32, 32, &SampleType::Float, RATE as usize, 1, None);
+            let mode = StreamMode::PollingShared {
+                autoconvert: true,
+                buffer_duration_hns: 2_000_000,
+            };
+            // A capture stream on a render device = shared-mode loopback (read-only).
+            client
+                .initialize_client(&format, &Direction::Capture, &mode)
+                .map_err(|e| e.to_string())?;
+            let capture = client.get_audiocaptureclient().map_err(|e| e.to_string())?;
+            client.start_stream().map_err(|e| e.to_string())?;
+            Ok(Tap {
+                name,
+                client,
+                capture,
+                bytes: VecDeque::new(),
+            })
+        };
+        let devices = targets(&wanted);
+        let started = ids(&devices);
+        let mut taps: Vec<Tap> = Vec::new();
+        let mut first_err = None;
+        for d in &devices {
+            match open(d) {
+                Ok(t) => taps.push(t),
+                Err(e) => {
+                    crate::log::line(format!("voice: can't listen to an output: {e}"));
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        if taps.is_empty() {
+            let _ = ready_tx.send(Err(first_err.unwrap_or_else(|| {
+                if wanted.is_empty() {
+                    "no speakers/headphones found".to_owned()
+                } else {
+                    format!("output device {wanted:?} not found")
+                }
+            })));
+            return;
+        }
+        let names: Vec<&str> = taps.iter().map(|t| t.name.as_str()).collect();
+        let _ = ready_tx.send(Ok(names.join(" + ")));
         let follow_default = wanted.is_empty();
         let mut checked = Instant::now();
-        let mut bytes: VecDeque<u8> = VecDeque::new();
-        while !stop.load(Ordering::Relaxed) {
+        'outer: while !stop.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_millis(20));
-            loop {
-                match capture.get_next_packet_size() {
-                    Ok(Some(0)) | Ok(None) => break,
-                    Ok(Some(_)) => {}
-                    Err(e) => {
-                        crate::log::line(format!("voice: capture error: {e}"));
-                        return;
+            let mut chunks: Vec<Vec<f32>> = Vec::with_capacity(taps.len());
+            for tap in &mut taps {
+                loop {
+                    match tap.capture.get_next_packet_size() {
+                        Ok(Some(0)) | Ok(None) => break,
+                        Ok(Some(_)) => {}
+                        Err(e) => {
+                            crate::log::line(format!("voice: capture error on {}: {e}", tap.name));
+                            break 'outer; // restart on whatever is current
+                        }
+                    }
+                    let before = tap.bytes.len();
+                    match tap.capture.read_from_device_to_deque(&mut tap.bytes) {
+                        Ok(info) if info.flags.silent => {
+                            // The buffer's contents are undefined when flagged silent.
+                            let n = tap.bytes.len() - before;
+                            tap.bytes.truncate(before);
+                            tap.bytes.extend(std::iter::repeat_n(0u8, n));
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            crate::log::line(format!("voice: capture error on {}: {e}", tap.name));
+                            break 'outer;
+                        }
                     }
                 }
-                let before = bytes.len();
-                match capture.read_from_device_to_deque(&mut bytes) {
-                    Ok(info) if info.flags.silent => {
-                        // The buffer's contents are undefined when flagged silent.
-                        let n = bytes.len() - before;
-                        bytes.truncate(before);
-                        bytes.extend(std::iter::repeat_n(0u8, n));
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        crate::log::line(format!("voice: capture error: {e}"));
-                        return;
-                    }
-                }
+                let whole = tap.bytes.len() / 4 * 4;
+                let raw: Vec<u8> = tap.bytes.drain(..whole).collect();
+                chunks.push(
+                    raw.chunks_exact(4)
+                        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                        .collect(),
+                );
             }
-            let whole = bytes.len() / 4 * 4;
-            if whole > 0 {
-                let raw: Vec<u8> = bytes.drain(..whole).collect();
-                let samples: Vec<f32> = raw
-                    .chunks_exact(4)
-                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                    .collect();
-                if tx.send(samples).is_err() {
-                    break;
-                }
+            let mixed = mix(&chunks);
+            if !mixed.is_empty() && tx.send(mixed).is_err() {
+                break;
             }
-            // Headphones plugged in / default changed: stop so we restart on the new one.
+            // Headphones plugged in / default changed: stop so we restart on the new ones.
             if follow_default && checked.elapsed() > Duration::from_secs(3) {
                 checked = Instant::now();
-                let now = wasapi::get_default_device(&Direction::Render)
-                    .ok()
-                    .and_then(|d| d.get_friendlyname().ok());
-                if now.is_some_and(|n| n != name) {
+                if ids(&targets("")) != started {
                     break;
                 }
             }
         }
-        let _ = client.stop_stream();
+        for tap in &taps {
+            let _ = tap.client.stop_stream();
+        }
     });
     ready_rx
         .recv_timeout(Duration::from_secs(10))
@@ -968,6 +1033,20 @@ pub fn test(dir: &Path, secs: u64, mut out: impl FnMut(String)) -> Result<(), St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixing_two_outputs() {
+        // One output: passed through untouched.
+        assert_eq!(mix(&[vec![0.1, -0.2]]), vec![0.1, -0.2]);
+        // Two: summed; the shorter one counts as silence; never past full scale.
+        assert_eq!(
+            mix(&[vec![0.5, 0.25, 0.9], vec![0.25, 0.5]]),
+            vec![0.75, 0.75, 0.9]
+        );
+        assert_eq!(mix(&[vec![0.8], vec![0.7]]), vec![1.0]);
+        assert_eq!(mix(&[vec![], vec![0.3]]), vec![0.3]);
+        assert!(mix(&[]).is_empty());
+    }
 
     fn tone(ms: usize, amp: f32) -> Vec<f32> {
         (0..ms * 16).map(|i| amp * (i as f32 * 0.3).sin()).collect()

@@ -245,6 +245,10 @@ bluestream-cli voice off
   doesn't land in the transcript.
 - **Headphones are followed:** if you plug them in or change the default output device, it
   switches over within a few seconds. To pin one device, use `--device`.
+- **Bluetooth earbuds work**, also when the call uses the earbuds' microphone. Some earbuds
+  then switch to a separate "Headset (Hands-Free)" output; bluestream listens to Windows'
+  output for calls as well as the normal one, so the call is heard either way. (Hands-free
+  sound is lower quality; using the laptop's mic for the call keeps the earbuds in stereo.)
 - **Audio isn't stored.** Each question's audio is sent once to the speech-to-text service you
   chose, and only the text continues.
 
