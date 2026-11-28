@@ -1,41 +1,25 @@
 //! # bluestream-transport
 //!
-//! Imperative shell for moving bytes between two computers. Every transport
-//! is reduced to the same tiny shape:
+//! Imperative shell for the connection between the two computers: a WebSocket
+//! peer link over the local network (any OS), plus UDP discovery.
 //!
-//! * [`connect`]`(&Endpoint) -> Result<Link>`
-//! * [`listen`]`(&ListenSpec) -> Result<Listener>` and [`accept`]`(&mut Listener) -> Result<Link>`
+//! * [`connect`]`(&Endpoint, code) -> Result<Link>`
+//! * [`listen`]`(&ListenSpec, code) -> Result<Listener>` and [`accept`]`(&mut Listener) -> Result<Link>`
 //!
-//! A [`Link`] is a blocking byte reader, a byte writer and a `close` function
-//! that unblocks both. Nothing above this crate knows which transport is used.
-//! Address parsing is pure and lives in [`spec`].
+//! A [`Link`] is a pair of channels (frames out, events in) and a `close`
+//! function. Nothing above this crate knows it is a WebSocket. Address parsing
+//! is pure and lives in [`spec`].
 
-pub mod devices;
+pub mod discovery;
 pub mod spec;
-mod tcp;
+mod ws;
 
-#[cfg(target_os = "linux")]
-mod rfcomm_linux;
-#[cfg(windows)]
-mod rfcomm_windows;
-
-use std::io::{Read, Write};
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use thiserror::Error;
 
-pub use devices::{paired_devices, PairedDevice};
-pub use spec::{
-    parse_endpoint, parse_listen, BtAddr, Endpoint, ListenSpec, DEFAULT_RFCOMM_CHANNEL,
-    DEFAULT_TCP_PORT,
-};
-
-/// The bluestream RFCOMM service class UUID (registered in SDP on Windows).
-pub const SERVICE_UUID: (u32, u16, u16, [u8; 8]) = (
-    0x6e1b_5a3c,
-    0x2f4d,
-    0x4c8a,
-    [0x9b, 0x7e, 0x0d, 0x5a, 0x1c, 0x3f, 0x8e, 0x21],
-);
+pub use spec::{parse_endpoint, parse_listen, Endpoint, ListenSpec, DEFAULT_LINK_PORT, LINK_PATH};
+pub use ws::{bearer, secrets_match, MAX_FRAME_BYTES};
 
 #[derive(Debug, Error)]
 pub enum TransportError {
@@ -45,47 +29,34 @@ pub enum TransportError {
         source: std::io::Error,
     },
     #[error("{0}")]
-    Unsupported(&'static str),
-}
-
-pub(crate) fn io_err(context: &'static str) -> impl FnOnce(std::io::Error) -> TransportError {
-    move |source| TransportError::Io { context, source }
+    Rejected(String),
 }
 
 pub type Closer = Arc<dyn Fn() + Send + Sync>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkEvent {
+    /// One protocol frame (JSON text).
+    Frame(String),
+    /// The link is gone; no more events follow.
+    Closed(String),
+}
+
 pub struct Link {
-    pub reader: Box<dyn Read + Send>,
-    pub writer: Box<dyn Write + Send>,
-    /// Shuts the link down in both directions; blocked reads return.
-    pub close: Closer,
     /// Human-readable description of the remote end.
     pub peer: String,
+    /// Queue a frame for sending.
+    pub tx: Sender<String>,
+    /// Incoming frames, then exactly one `Closed`.
+    pub rx: Receiver<LinkEvent>,
+    /// Shut the link down; `rx` then yields `Closed`.
+    pub close: Closer,
 }
 
 pub struct Listener {
-    /// Human-readable description of where we listen (actual port/channel).
+    /// Where we listen (actual address and port).
     pub description: String,
     accept: Box<dyn FnMut() -> Result<Link, TransportError> + Send>,
-}
-
-pub fn connect(endpoint: &Endpoint) -> Result<Link, TransportError> {
-    match endpoint {
-        Endpoint::Tcp(addr) => tcp::connect(addr),
-        Endpoint::Rfcomm { address, channel } => rfcomm_connect(*address, *channel),
-    }
-}
-
-pub fn listen(spec: &ListenSpec) -> Result<Listener, TransportError> {
-    match spec {
-        ListenSpec::Tcp(addr) => tcp::listen(addr),
-        ListenSpec::Rfcomm { channel } => rfcomm_listen(*channel),
-    }
-}
-
-/// Block until the next inbound link arrives.
-pub fn accept(listener: &mut Listener) -> Result<Link, TransportError> {
-    (listener.accept)()
 }
 
 impl Listener {
@@ -100,33 +71,15 @@ impl Listener {
     }
 }
 
-#[cfg(windows)]
-fn rfcomm_connect(address: BtAddr, channel: Option<u8>) -> Result<Link, TransportError> {
-    rfcomm_windows::connect(address, channel)
-}
-#[cfg(windows)]
-fn rfcomm_listen(channel: Option<u8>) -> Result<Listener, TransportError> {
-    rfcomm_windows::listen(channel)
+pub fn connect(endpoint: &Endpoint, pairing_code: &str) -> Result<Link, TransportError> {
+    ws::connect(endpoint, pairing_code)
 }
 
-#[cfg(target_os = "linux")]
-fn rfcomm_connect(address: BtAddr, channel: Option<u8>) -> Result<Link, TransportError> {
-    rfcomm_linux::connect(address, channel)
-}
-#[cfg(target_os = "linux")]
-fn rfcomm_listen(channel: Option<u8>) -> Result<Listener, TransportError> {
-    rfcomm_linux::listen(channel)
+pub fn listen(spec: &ListenSpec, pairing_code: &str) -> Result<Listener, TransportError> {
+    ws::listen(spec, pairing_code.to_owned())
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
-fn rfcomm_connect(_: BtAddr, _: Option<u8>) -> Result<Link, TransportError> {
-    Err(TransportError::Unsupported(
-        "RFCOMM on this OS is planned for milestone 8 (macOS IOBluetooth); use tcp:",
-    ))
-}
-#[cfg(not(any(windows, target_os = "linux")))]
-fn rfcomm_listen(_: Option<u8>) -> Result<Listener, TransportError> {
-    Err(TransportError::Unsupported(
-        "RFCOMM on this OS is planned for milestone 8 (macOS IOBluetooth); use tcp:",
-    ))
+/// Block until the next authorised peer connects.
+pub fn accept(listener: &mut Listener) -> Result<Link, TransportError> {
+    (listener.accept)()
 }

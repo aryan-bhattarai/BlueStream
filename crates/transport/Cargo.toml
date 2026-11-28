@@ -1,23 +1,15 @@
 [package]
 name = "bluestream-transport"
-description = "Imperative shell: byte-stream transports (TCP, Bluetooth RFCOMM) behind one small interface."
+description = "Imperative shell: the peer link between two computers (WebSocket over the local network) and LAN discovery."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 thiserror.workspace = true
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
-  "Win32_Foundation",
-  "Win32_Networking_WinSock",
-  "Win32_Devices_Bluetooth",
-  "Win32_System_Com",
-] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-libc = "0.2"
+serde.workspace = true
+serde_json.workspace = true
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 
 [lints]
 workspace = true

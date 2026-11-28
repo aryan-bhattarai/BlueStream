@@ -17,7 +17,19 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-pub type UiHook = Arc<dyn Fn() + Send + Sync>;
+/// Saves a PNG of the panel to the given path.
+pub type ScreenshotHook = Arc<dyn Fn(std::path::PathBuf) -> Result<(), String> + Send + Sync>;
+
+/// Optional capabilities the hosting process adds to the API.
+#[derive(Clone, Default)]
+pub struct Extras {
+    /// Show the panel (optionally on a tab: receive|send|agent|docs|settings).
+    pub ui_show: Option<Arc<dyn Fn(Option<String>) + Send + Sync>>,
+    /// Save a PNG of the panel to the given path.
+    pub ui_screenshot: Option<ScreenshotHook>,
+    /// Extra status fields: pairing code, teleprompter link, discovered computers…
+    pub info: Option<Arc<dyn Fn() -> Value + Send + Sync>>,
+}
 
 // ---- pure: views -----------------------------------------------------------
 
@@ -224,7 +236,7 @@ fn error(status: u16, code: &str, message: impl Into<String>) -> (u16, Value) {
 
 fn handle(
     service: &Service,
-    ui: &Option<UiHook>,
+    extras: &Extras,
     method: &str,
     path: &str,
     qs: &str,
@@ -237,7 +249,78 @@ fn handle(
         |s: &str| MessageId::parse(s).map_err(|e| error(400, "validation_failed", e.to_string()));
     let snap = service.snapshot();
     match (method, segments.as_slice()) {
-        ("GET", ["v1", "status"]) => (200, status_view(&snap, service.last_agent_call_ms())),
+        ("GET", ["v1", "status"]) => {
+            let mut v = status_view(&snap, service.last_agent_call_ms());
+            if let (Some(info), Value::Object(map)) = (&extras.info, &mut v) {
+                if let Value::Object(more) = info() {
+                    map.extend(more);
+                }
+            }
+            (200, v)
+        }
+        ("GET", ["v1", "discovered"]) => {
+            let found = extras
+                .info
+                .as_ref()
+                .map(|f| f()["discovered"].clone())
+                .unwrap_or(Value::Array(vec![]));
+            (200, found)
+        }
+        // Streaming: open, append (shown live on the other side), finish (sent as one message).
+        ("POST", ["v1", "streams"]) => {
+            let reply_to = match parse_body()
+                .ok()
+                .and_then(|b| b.get("reply_to").and_then(Value::as_str).map(str::to_owned))
+            {
+                Some(r) => match msg_id(&r) {
+                    Ok(id) => Some(id),
+                    Err(e) => return e,
+                },
+                None => None,
+            };
+            service.stream_open(reply_to).map_or_else(
+                |e| error(400, "rejected", e),
+                |id| (201, json!({"stream_id": id.as_str()})),
+            )
+        }
+        ("POST", ["v1", "streams", id, "append"]) => match (msg_id(id), parse_body()) {
+            (Err(e), _) => e,
+            (_, Err(e)) => error(400, "validation_failed", e.to_string()),
+            (Ok(id), Ok(b)) => match b.get("text").and_then(Value::as_str) {
+                None => error(400, "validation_failed", "missing \"text\" (string)"),
+                Some(t) => service.stream_append(id, t.to_owned()).map_or_else(
+                    |e| error(400, "rejected", e),
+                    |()| (200, json!({"ok": true})),
+                ),
+            },
+        },
+        ("POST", ["v1", "streams", id, "finish"]) => match (msg_id(id), parse_body()) {
+            (Err(e), _) => e,
+            (_, Err(e)) => error(400, "validation_failed", e.to_string()),
+            (Ok(id), Ok(b)) => {
+                let content = match b.get("content").and_then(Value::as_str).map(Content::parse) {
+                    None => None,
+                    Some(Ok(c)) => Some(c),
+                    Some(Err(e)) => return error(400, "validation_failed", e.to_string()),
+                };
+                let metadata: Metadata = match b.get("metadata") {
+                    None | Some(Value::Null) => Metadata::new(),
+                    Some(m) => match serde_json::from_value(m.clone()) {
+                        Ok(m) => m,
+                        Err(_) => {
+                            return error(
+                                400,
+                                "validation_failed",
+                                "metadata must be an object of strings",
+                            )
+                        }
+                    },
+                };
+                service
+                    .stream_finish(id, content, metadata)
+                    .map_or_else(|e| error(400, "rejected", e), |r| (201, record_view(&r)))
+            }
+        },
         ("GET", ["v1", "messages"]) => {
             let q = parse_query(qs);
             (
@@ -305,29 +388,42 @@ fn handle(
                 thread::sleep(Duration::from_millis(150));
             }
         }
-        ("POST", ["v1", "ui", "show"]) => match ui {
+        ("POST", ["v1", "ui", "show"]) => match &extras.ui_show {
             Some(show) => {
-                show();
+                show(crate::prompter::query_param(&format!("?{qs}"), "tab").map(str::to_owned));
                 (200, json!({"ok": true}))
             }
             None => error(404, "not_found", "no UI in this process"),
+        },
+        ("POST", ["v1", "ui", "screenshot"]) => match (
+            &extras.ui_screenshot,
+            parse_body()
+                .ok()
+                .and_then(|b| b["path"].as_str().map(std::path::PathBuf::from)),
+        ) {
+            (None, _) => error(404, "not_found", "no UI in this process"),
+            (_, None) => error(400, "validation_failed", "missing \"path\""),
+            (Some(shot), Some(path)) => {
+                shot(path).map_or_else(|e| error(500, "failed", e), |()| (200, json!({"ok": true})))
+            }
         },
         _ => error(404, "not_found", format!("{method} {path}")),
     }
 }
 
 /// Serve the API on 127.0.0.1:`port` (blocks; run in a thread).
-pub fn serve(port: u16, token: String, service: Service, ui: Option<UiHook>) -> Result<(), String> {
+pub fn serve(port: u16, token: String, service: Service, extras: Extras) -> Result<(), String> {
     let server = Arc::new(
         tiny_http::Server::http(("127.0.0.1", port))
             .map_err(|e| format!("API port {port}: {e}"))?,
     );
     let expected = format!("Bearer {token}");
-    for _ in 0..8 {
-        let (server, service, ui, expected) = (
+    // Long-polls (wait) hold a thread each, so keep a generous pool.
+    for _ in 0..16 {
+        let (server, service, extras, expected) = (
             Arc::clone(&server),
             service.clone(),
-            ui.clone(),
+            extras.clone(),
             expected.clone(),
         );
         thread::spawn(move || {
@@ -345,7 +441,7 @@ pub fn serve(port: u16, token: String, service: Service, ui: Option<UiHook>) -> 
                         .as_reader()
                         .take(4 * 1024 * 1024)
                         .read_to_string(&mut body);
-                    handle(&service, &ui, req.method().as_str(), path, qs, &body)
+                    handle(&service, &extras, req.method().as_str(), path, qs, &body)
                 } else {
                     error(401, "unauthorized", "missing or wrong bearer token")
                 };

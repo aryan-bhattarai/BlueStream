@@ -5,7 +5,7 @@ description: Read, wait for, and reply to text sent from the user's other comput
 
 # bluestream: talk to the user's other computer
 
-bluestream links two computers over Bluetooth. Text the user selects or sends on one machine
+bluestream links two computers on the same network. Text the user selects or sends on one machine
 arrives on the other. You reach it through the `bluestream_*` MCP tools, or the
 `bluestream-cli` command if MCP isn't configured.
 
@@ -47,7 +47,20 @@ Pass `in_reply_to: <message_id>` to wait for the answer to something you sent. I
 `{timeout: true}` if nothing came. Don't call it in a tight loop; tell the user you're
 waiting, or stop after a reasonable time.
 
-## Skill 4: conversations
+## Skill 4: stream long answers live
+
+`bluestream_stream` writes a message piece by piece, so the user sees it on the other computer
+(and on their phone teleprompter) while you are still producing it.
+
+1. First call: `{text: "<first part>", reply_to: <message_id>}` returns `stream_id`.
+2. Further calls: `{stream_id, text: "<next part>"}`. Send a sentence or a paragraph at a time.
+3. Last call: `{stream_id, text: "<final part or empty>", done: true}` delivers the whole text as
+   one normal reply.
+
+Use it for answers longer than a few sentences or that take a while to produce. Short answers can
+just use `bluestream_reply`.
+
+## Skill 5: conversations
 
 `bluestream_conversation {conversation_id}` returns the full thread, oldest first. Use it
 for context before replying to a follow-up.
@@ -67,3 +80,5 @@ for m in unread:
 ## CLI equivalents
 
 `bluestream-cli status | inbox | send <text> | reply <id> <text> | read <id> | done <id> | wait [--reply-to ID] [--timeout S]`
+
+Stream a command's output live: `some-command | bluestream-cli stream --reply-to <id>`.

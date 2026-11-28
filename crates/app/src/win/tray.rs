@@ -3,6 +3,7 @@
 //! (so the icon stays live while the popup window is hidden).
 
 use super::{fill_wide, wide};
+use crate::config::{Hotkey, HotkeyKey};
 use crate::icon::{render, IconState};
 use std::sync::mpsc::Sender;
 use std::sync::{Mutex, OnceLock};
@@ -13,7 +14,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+    RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_F1,
 };
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
@@ -33,6 +34,11 @@ pub enum TrayEvent {
     ShowPopup,
     ToggleSelectMode,
     ToggleAutoCopy,
+    ToggleNotifyIncoming,
+    ToggleNotifySent,
+    TogglePrompter,
+    OpenPrompter,
+    Reconnect,
     SendSelection,
     Quit,
 }
@@ -44,20 +50,48 @@ pub struct TrayView {
     pub tooltip: String,
     pub select_mode: bool,
     pub auto_copy: bool,
+    pub notify_incoming: bool,
+    pub notify_sent: bool,
+    pub prompter: bool,
 }
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_REFRESH: u32 = WM_APP + 2;
 const WM_BALLOON: u32 = WM_APP + 3;
-const HOTKEY_TOGGLE: i32 = 1;
-const HOTKEY_SEND: i32 = 2;
-const ID_OPEN: usize = 1;
-const ID_SELECT: usize = 2;
-const ID_AUTOCOPY: usize = 3;
-const ID_QUIT: usize = 9;
+/// Menu entries: (id, event).
+const MENU: [(usize, TrayEvent); 9] = [
+    (1, TrayEvent::ShowPopup),
+    (2, TrayEvent::ToggleSelectMode),
+    (3, TrayEvent::ToggleAutoCopy),
+    (4, TrayEvent::ToggleNotifyIncoming),
+    (5, TrayEvent::ToggleNotifySent),
+    (6, TrayEvent::TogglePrompter),
+    (7, TrayEvent::OpenPrompter),
+    (8, TrayEvent::Reconnect),
+    (9, TrayEvent::Quit),
+];
+
+/// Pure: Win32 modifier flags + virtual key for a parsed shortcut.
+pub fn win32_hotkey(hk: &Hotkey) -> (u32, u32) {
+    let mods = [
+        (hk.ctrl, MOD_CONTROL),
+        (hk.alt, MOD_ALT),
+        (hk.shift, MOD_SHIFT),
+        (hk.win, MOD_WIN),
+    ]
+    .iter()
+    .filter(|(on, _)| *on)
+    .fold(MOD_NOREPEAT, |acc, (_, m)| acc | m);
+    let vk = match hk.key {
+        HotkeyKey::Char(c) => u32::from(c as u8),
+        HotkeyKey::F(n) => u32::from(VK_F1) + u32::from(n) - 1,
+    };
+    (mods, vk)
+}
 
 struct Ctx {
     events: Sender<TrayEvent>,
+    hotkeys: Vec<(TrayEvent, Hotkey)>,
     view: Mutex<TrayView>,
     balloon: Mutex<Option<(String, String)>>,
     hwnd: Mutex<isize>,
@@ -105,10 +139,15 @@ fn post(ctx: &Ctx, msg: u32) {
 /// Start the tray thread. Hotkeys: Ctrl+Alt+B toggles the panel,
 /// Ctrl+Alt+C sends the current selection. Returns an error message for each
 /// hotkey that could not be registered (already taken by another app).
-pub fn start(initial: TrayView, events: Sender<TrayEvent>) -> Tray {
+pub fn start(
+    initial: TrayView,
+    hotkeys: Vec<(TrayEvent, Hotkey)>,
+    events: Sender<TrayEvent>,
+) -> Tray {
     let taskbar_created = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
     let _ = CTX.set(Ctx {
         events,
+        hotkeys,
         view: Mutex::new(initial),
         balloon: Mutex::new(None),
         hwnd: Mutex::new(0),
@@ -218,42 +257,78 @@ fn show_balloon(hwnd: HWND) {
 
 fn show_menu(hwnd: HWND) {
     let Some(ctx) = CTX.get() else { return };
-    let (select, autocopy) = ctx
-        .view
-        .lock()
-        .map(|v| (v.select_mode, v.auto_copy))
-        .unwrap_or((false, false));
-    let check = |on: bool| {
-        if on {
-            MF_STRING | MF_CHECKED
-        } else {
-            MF_STRING
-        }
+    let Ok(view) = ctx.view.lock().map(|v| v.clone()) else {
+        return;
     };
+    let shortcut = |e: TrayEvent| {
+        ctx.hotkeys
+            .iter()
+            .find(|(ev, _)| {
+                *ev == e || (e == TrayEvent::ShowPopup && *ev == TrayEvent::TogglePopup)
+            })
+            .map(|(_, hk)| format!("\t{}", describe(hk)))
+            .unwrap_or_default()
+    };
+    let item = |id: usize, on: Option<bool>, label: &str, e: TrayEvent| {
+        (id, on, format!("{label}{}", shortcut(e)))
+    };
+    let entries = [
+        Some(item(1, None, "Open bluestream", TrayEvent::ShowPopup)),
+        None,
+        Some(item(
+            2,
+            Some(view.select_mode),
+            "Select mode (send what I select)",
+            TrayEvent::ToggleSelectMode,
+        )),
+        Some(item(
+            3,
+            Some(view.auto_copy),
+            "Copy incoming to clipboard",
+            TrayEvent::ToggleAutoCopy,
+        )),
+        Some(item(
+            4,
+            Some(view.notify_incoming),
+            "Notify when text arrives",
+            TrayEvent::ToggleNotifyIncoming,
+        )),
+        Some(item(
+            5,
+            Some(view.notify_sent),
+            "Notify when text is sent",
+            TrayEvent::ToggleNotifySent,
+        )),
+        None,
+        Some(item(
+            6,
+            Some(view.prompter),
+            "Teleprompter for phones",
+            TrayEvent::TogglePrompter,
+        )),
+        Some(item(7, None, "Open teleprompter", TrayEvent::OpenPrompter)),
+        Some(item(8, None, "Reconnect", TrayEvent::Reconnect)),
+        None,
+        Some(item(9, None, "Quit bluestream", TrayEvent::Quit)),
+    ];
     // SAFETY: menu created, shown modally on this thread, then destroyed.
     let choice = unsafe {
         let menu = CreatePopupMenu();
-        AppendMenuW(
-            menu,
-            MF_STRING,
-            ID_OPEN,
-            wide("Open bluestream\tCtrl+Alt+B").as_ptr(),
-        );
-        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-        AppendMenuW(
-            menu,
-            check(select),
-            ID_SELECT,
-            wide("Select mode (send what I select)").as_ptr(),
-        );
-        AppendMenuW(
-            menu,
-            check(autocopy),
-            ID_AUTOCOPY,
-            wide("Copy incoming to clipboard").as_ptr(),
-        );
-        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-        AppendMenuW(menu, MF_STRING, ID_QUIT, wide("Quit bluestream").as_ptr());
+        for entry in &entries {
+            match entry {
+                None => {
+                    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+                }
+                Some((id, on, label)) => {
+                    let flags = if *on == Some(true) {
+                        MF_STRING | MF_CHECKED
+                    } else {
+                        MF_STRING
+                    };
+                    AppendMenuW(menu, flags, *id, wide(label).as_ptr());
+                }
+            }
+        }
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
         SetForegroundWindow(hwnd);
@@ -270,16 +345,29 @@ fn show_menu(hwnd: HWND) {
         DestroyMenu(menu);
         choice as usize
     };
-    let event = match choice {
-        ID_OPEN => Some(TrayEvent::ShowPopup),
-        ID_SELECT => Some(TrayEvent::ToggleSelectMode),
-        ID_AUTOCOPY => Some(TrayEvent::ToggleAutoCopy),
-        ID_QUIT => Some(TrayEvent::Quit),
-        _ => None,
-    };
-    if let Some(e) = event {
-        let _ = ctx.events.send(e);
+    if let Some((_, e)) = MENU.iter().find(|(id, _)| *id == choice) {
+        let _ = ctx.events.send(*e);
     }
+}
+
+/// Pure: "Ctrl+Alt+S" style text for a shortcut.
+pub fn describe(hk: &Hotkey) -> String {
+    let key = match hk.key {
+        HotkeyKey::Char(c) => c.to_string(),
+        HotkeyKey::F(n) => format!("F{n}"),
+    };
+    [
+        (hk.ctrl, "Ctrl"),
+        (hk.alt, "Alt"),
+        (hk.shift, "Shift"),
+        (hk.win, "Win"),
+    ]
+    .iter()
+    .filter(|(on, _)| *on)
+    .map(|(_, n)| (*n).to_owned())
+    .chain(std::iter::once(key))
+    .collect::<Vec<_>>()
+    .join("+")
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -307,10 +395,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         },
         WM_REFRESH => refresh(NIM_MODIFY),
         WM_BALLOON => show_balloon(hwnd),
-        WM_HOTKEY if wparam as i32 == HOTKEY_TOGGLE => send(TrayEvent::TogglePopup),
-        WM_HOTKEY if wparam as i32 == HOTKEY_SEND => {
-            crate::log::line("hotkey Ctrl+Alt+C");
-            send(TrayEvent::SendSelection)
+        WM_HOTKEY => {
+            // Hotkey ids are 1-based indexes into the binding list.
+            if let Some((event, _)) = ctx.hotkeys.get(wparam.wrapping_sub(1)) {
+                send(*event);
+            }
         }
         m if m == ctx.taskbar_created => refresh(NIM_ADD), // Explorer restarted
         // SAFETY: default handling for everything else.
@@ -355,21 +444,19 @@ fn run() {
         }
         let mut icon: HICON = std::ptr::null_mut();
         apply_view(hwnd, NIM_ADD, &mut icon);
-        let ok_b = RegisterHotKey(
-            hwnd,
-            HOTKEY_TOGGLE,
-            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-            u32::from(b'B'),
-        ) != 0;
-        let ok_c = RegisterHotKey(
-            hwnd,
-            HOTKEY_SEND,
-            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-            u32::from(b'C'),
-        ) != 0;
-        crate::log::line(format!(
-            "hotkeys registered: Ctrl+Alt+B={ok_b} Ctrl+Alt+C={ok_c}"
-        ));
+        if let Some(ctx) = CTX.get() {
+            let results: Vec<String> = ctx
+                .hotkeys
+                .iter()
+                .enumerate()
+                .map(|(i, (_, hk))| {
+                    let (mods, vk) = win32_hotkey(hk);
+                    let ok = RegisterHotKey(hwnd, i as i32 + 1, mods, vk) != 0;
+                    format!("{}={}", describe(hk), if ok { "ok" } else { "TAKEN" })
+                })
+                .collect();
+            crate::log::line(format!("hotkeys: {}", results.join(", ")));
+        }
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
@@ -389,5 +476,23 @@ pub fn remove() {
             // SAFETY: deleting our own icon.
             unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::parse_hotkey;
+
+    #[test]
+    fn hotkey_mapping() {
+        let hk = parse_hotkey("Ctrl+Alt+S").unwrap().unwrap();
+        assert_eq!(
+            win32_hotkey(&hk),
+            (MOD_NOREPEAT | MOD_CONTROL | MOD_ALT, u32::from(b'S'))
+        );
+        let f9 = parse_hotkey("Ctrl+Shift+F9").unwrap().unwrap();
+        assert_eq!(win32_hotkey(&f9).1, u32::from(VK_F1) + 8);
+        assert_eq!(describe(&f9), "Ctrl+Shift+F9");
     }
 }

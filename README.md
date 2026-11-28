@@ -1,36 +1,41 @@
 # bluestream
 
-A private text bridge between two computers over Bluetooth, for people and AI agents.
-Select text on one machine and it shows up on the other. Agents on either side can read it and reply.
+A private text bridge between two computers on the same network, for people and AI agents.
+Select text on one machine and it shows up on the other. The other side (a person or an AI
+agent) can answer, and the answer **streams back live**, including onto a **phone teleprompter**.
 
 Design and rationale: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-## Getting started (new install)
+## Getting started
 
-1. **Pair the two computers** in each OS's Bluetooth settings. On Linux also run
-   `bluetoothctl trust <MAC>` (see Pairing notes below).
-2. **Install on each computer:**
+1. **Install on both computers.** They must be on the same Wi-Fi/LAN.
    - Windows: `powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Autostart`
-     (needs [Rust](https://rustup.rs) to build). This installs to `%LOCALAPPDATA%\Programs\bluestream`,
-     adds a Start-menu entry, puts `bluestream-cli` on your PATH and starts the app.
+     (builds with [Rust](https://rustup.rs)). It installs to `%LOCALAPPDATA%\Programs\bluestream`,
+     adds a Start-menu entry, puts `bluestream-cli` on PATH and starts the app.
      `-Uninstall` removes it again.
-   - Linux: `scripts/install.sh` installs a headless background service plus `bluestream-cli`.
-3. **Connect them.** On one computer, open the panel and go to **Settings → Connection**. Choose
-   "Connect to the other computer", pick it from your paired devices, then click **Apply & restart**.
-   The other computer keeps the default, "Wait for the other computer to connect".
-4. **Optional, for agents:** Agent tab → **Add to Claude Code** and **Install skill**
-   (or run `bluestream-cli setup-agent`).
+   - Linux / macOS: `scripts/install.sh` installs a background service plus `bluestream-cli`.
+2. **Pair them.**
+   - Computer **B** keeps the default, "Wait for the other computer". Its pairing code is in
+     Settings → Connection, or run `bluestream-cli pair`.
+   - On computer **A**, open Settings → Connection and choose **Connect to the other computer**.
+     Click B in **Found on your network** (or type its IP), enter B's pairing code, then **Apply & restart**.
+   - Headless: `bluestream --headless --mode connect --address <B's IP> --code <code>`.
+3. **Allow it through the firewall.** The first time, Windows asks whether bluestream may use
+   the network: allow it on **private** networks.
+4. **Phone teleprompter (optional).** Go to Settings → Teleprompter and scan the QR code with your phone.
+5. **Agents (optional).** In the Agent tab click **Add to Claude Code** and **Install skill**, or run
+   `bluestream-cli setup-agent`.
 
 ## What the two programs are
 
-- **`bluestream`** is the app itself. On Windows it's the tray icon and panel; on Linux it's the
-  background service (`--headless`). It keeps the Bluetooth link and your message history.
+- **`bluestream`** is the app itself. On Windows it's the tray icon and panel; on Linux/macOS it's
+  the background service (`--headless`). It keeps the connection and your message history.
 - **`bluestream-cli`** is a command for terminals, scripts and AI agents. It talks to the
-  running app, e.g. `bluestream-cli send "hi"`, `bluestream-cli inbox`, `bluestream-cli mcp`.
+  running app: `bluestream-cli send "hi"`, `inbox`, `reply`, `stream`, `mcp`…
 
 ## Using it (Windows)
 
-`bluestream.exe` runs in the background with a tray icon. The icon's colour shows the connection:
+The tray icon's colour shows the connection:
 
 | Icon | Meaning |
 |---|---|
@@ -44,104 +49,120 @@ Design and rationale: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 | Tab | What it does |
 |---|---|
 | **Receive** | Incoming text. Click a message to copy it; the sender then sees it as *seen*. **↩ Reply** answers it, and the reply is linked to that message. |
-| **Send** | Type or paste text, then **Send** (or Ctrl+Enter). **Send clipboard** sends what you copied. Click a sent message to copy it again. Status: *queued*, then *delivered*, then *seen*; *done* means an agent on the other side marked it handled. |
-| **Agent** | One-line setup for Claude Code or any MCP client, the API token, and agent activity. |
-| **Settings** | Which computer to connect to, behaviour toggles, start with Windows, quit. |
+| **Send** | Type or paste text, then **Send** (or Ctrl+Enter). **Send clipboard** sends what you copied. Click a sent message to copy it again. |
+| **Agent** | One-click setup for Claude Code / any MCP client, the API token, and agent activity. |
+| **Docs** | How everything works, built into the app. |
+| **Settings** | Connection and pairing, teleprompter and QR code, toggles, start with Windows, quit. |
 
-**Three ways to send text:**
+**Ways to send text:**
 1. Type it in the **Send** tab.
 2. Select text anywhere and press **Ctrl+Alt+C**.
-3. Turn on **Select mode** (panel footer or tray menu). Any text you select with the mouse,
-   by dragging or double-clicking, is sent automatically.
-   - Terminals work: they're copied with Ctrl+Insert instead of Ctrl+C, so nothing running in
-     them gets interrupted. Password managers and bluestream itself are skipped.
-   - Text that looks like a password or key is skipped.
+3. Turn on **Select mode** (**Ctrl+Alt+S**). Anything you select with the mouse, by dragging or
+   double-clicking, is sent automatically.
+   - Terminals work: they're copied with Ctrl+Insert, so running programs aren't interrupted.
+   - Password managers are skipped, and so is text that looks like a password or key.
    - The same selection isn't sent twice within 10 s.
-   - Text that just arrived from the other computer isn't echoed back.
-   - Your clipboard's text content is restored after each capture.
+   - Text that just arrived isn't echoed back.
+   - Your clipboard is restored afterwards.
 
-**Notifications and clipboard** (Settings → Sending & receiving, or the panel footer):
-- Notify when text arrives.
-- Notify when text is sent by select mode or Ctrl+Alt+C.
-- Auto-copy incoming text to the clipboard.
+### Shortcuts (every toggle has one)
 
-**Replying from a Linux machine** (no GUI there yet):
+| Shortcut | Action |
+|---|---|
+| **Ctrl+Alt+B** | open / hide the panel |
+| **Ctrl+Alt+C** | send the selected text |
+| **Ctrl+Alt+S** | select mode on/off |
+| **Ctrl+Alt+A** | auto-copy incoming text to the clipboard on/off |
+| **Ctrl+Alt+N** | notification when text arrives on/off |
+| **Ctrl+Alt+M** | notification when text is sent on/off |
+| **Ctrl+Alt+T** | phone teleprompter sharing on/off |
+| **Ctrl+Alt+R** | reconnect |
+
+Each toggle pops up a notification saying ON or OFF. To change a shortcut, edit `"hotkeys"` in
+`%APPDATA%\bluestream\config.json` (e.g. `"select_mode": "Ctrl+Shift+F9"`; empty string disables it),
+then restart. The same toggles are in the tray icon's right-click menu.
+
+## Phone teleprompter
+
+Every bluestream computer can serve a teleprompter page on port **47802**. Settings → Teleprompter
+shows its link and QR code; `bluestream-cli prompter` prints the link.
+
+- The page shows the conversation. Replies appear **word by word while they are being written**,
+  with requests shown small and answers large.
+- **Phone controls** (tap the screen to show them): A−/A+ text size, **Follow** (keep the newest
+  text in view), **▶ Scroll** (steady scrolling with adjustable speed), **Mirror** (for prompter
+  glass), **Answers only**, Clear, full screen. The screen stays awake.
+- The link contains a secret key. Anyone on your network who has it can read the conversation,
+  so turn sharing off (**Ctrl+Alt+T**) when you don't need it.
+
+**Streaming a reply** from the other computer, so it appears live on the teleprompter:
 
 ```sh
-bluestream-cli inbox                     # shows ids
-bluestream-cli reply <id> "your answer"  # or pipe it:  some-command | bluestream-cli reply <id> -
-bluestream-cli send "new message"
+bluestream-cli inbox                                  # find the request's id
+some-command | bluestream-cli stream --reply-to <id>  # e.g. claude -p "…" | bluestream-cli stream --reply-to <id>
 ```
 
-An AI agent on that machine can do the same through MCP (`bluestream-cli setup-agent`).
-
-Settings live in `%APPDATA%\bluestream\config.json` and history in `history.json`. If something
-misbehaves, see `bluestream.log` in the same folder.
+Agents do the same with the `bluestream_stream` MCP tool.
 
 ## Agents
 
-Agents talk to the running app on the same computer. They never touch Bluetooth directly.
+Agents talk to the running app on the same computer through the MCP server or the local API.
 
 ```sh
-# Claude Code (exact path is shown in the Agent tab)
-claude mcp add bluestream -- "%LOCALAPPDATA%\Programs\bluestream\bluestream-cli.exe" mcp
+bluestream-cli setup-agent     # installs the skill + registers the MCP server with Claude Code
 ```
 
 The MCP tools are `bluestream_status`, `bluestream_list_messages`, `bluestream_send`,
-`bluestream_reply`, `bluestream_mark`, `bluestream_wait_for_message` and `bluestream_conversation`.
-The agent skill is in [`skills/bluestream/SKILL.md`](skills/bluestream/SKILL.md).
+`bluestream_reply`, `bluestream_mark`, `bluestream_wait_for_message`, `bluestream_conversation`
+and `bluestream_stream`. The skill is [`skills/bluestream/SKILL.md`](skills/bluestream/SKILL.md),
+and `bluestream-cli skill` prints it.
 
 Scripts can use the CLI or the HTTP API on `127.0.0.1:47800`. Every request needs
-`Authorization: Bearer <token from %APPDATA%\bluestream\api-token>`.
+`Authorization: Bearer <token from the data folder's api-token file>`.
 
 ```sh
 bluestream-cli send "hello"            # or: echo text | bluestream-cli send -
 bluestream-cli inbox                   # unread incoming
 bluestream-cli reply <id> "answer"
 bluestream-cli wait --timeout 60       # block until something arrives
+bluestream-cli discover                # bluestream computers on the network
 ```
 
-## Linux (headless for now)
+## Linux / macOS
 
 ```sh
-./bluestream --headless --mode listen --address rfcomm --name "Ubuntu"   # waits on RFCOMM channel 22
+./bluestream --headless                                   # wait for the other computer (prints address + pairing code)
+./bluestream --headless --mode connect --address 192.168.1.20 --code ABCD-EFGH
 ./bluestream-cli inbox
 ```
 
-The Ubuntu test laptop runs this under `~/bluestream/run-bluestream.sh`, which restarts it if it exits.
-The Linux log records only message IDs and sizes, never content.
+Other flags: `--name`, `--port`, `--prompter on|off`, `--prompter-port`, `--api-port`.
+Settings persist in `~/.config/bluestream/config.json`. The log records only message ids and
+sizes, never content. There's no desktop window on Linux/macOS yet; use the CLI and the
+teleprompter page.
 
-## Pairing notes
+## Network & security
 
-- Pair the two computers in the OS first. On Linux also run `bluetoothctl trust <MAC>`. Otherwise
-  BlueZ forgets the pairing when Bluetooth is switched off, and Windows then fails with
-  `os error 10051`.
-- Windows may list the other laptop as "Connected audio". That's harmless.
+| Port | What | Reachable from |
+|---|---|---|
+| 47801/tcp | connection between the two computers (WebSocket) | local network, needs the pairing code |
+| 47802/tcp | teleprompter page | local network, needs the viewer key in the link |
+| 47803/udp | discovery broadcasts (name + port only, no secrets) | local network |
+| 47800/tcp | agent/CLI API | this computer only, needs the API token |
 
-## Build
+Traffic stays on your local network but is **not encrypted**. Use bluestream on networks you trust.
+
+## Build & test
 
 ```sh
-cargo test --workspace                      # 59 tests: core, transport, app, API/MCP end-to-end
-cargo build --release -p bluestream         # bluestream.exe + bluestream-cli.exe
+cargo test --workspace                      # unit, property and end-to-end tests
+cargo build --release -p bluestream         # bluestream(.exe) + bluestream-cli(.exe)
 # Linux binaries from Windows (needs `pip install ziglang` + `cargo install cargo-zigbuild`):
 cargo zigbuild --release -p bluestream --target x86_64-unknown-linux-gnu.2.35
 ```
 
 | Crate | Role |
 |---|---|
-| `crates/core` | pure functional core: protocol, lifecycle, store, engine, select-mode rules |
-| `crates/transport` | TCP + Bluetooth RFCOMM (Windows Winsock, Linux BlueZ) |
-| `crates/app` | service, HTTP API, MCP, CLI, and on Windows the tray, popup, select mode and autostart |
-
-## Status
-
-| Milestone | State |
-|---|---|
-| 1. Bluetooth communication | ✅ validated Windows 11 ↔ Ubuntu 22.04 (reconnects, queueing, exactly-once, 707 KB messages) |
-| 2. Functional core | ✅ |
-| 3. Service, local API, CLI | ✅ |
-| 4. MCP server + agent skill | ✅ (tested over stdio and end-to-end) |
-| 5. Clipboard, select mode, hotkeys | ✅ Windows |
-| 6. Tray app, notifications, autostart | ✅ Windows |
-| 7. App-level encryption / pairing code | not started (currently relies on Bluetooth pairing encryption) |
-| 8. Linux/macOS GUI, installers | not started |
+| `crates/core` | pure functional core: protocol, lifecycle, store, engine (incl. streaming), select-mode rules |
+| `crates/transport` | WebSocket link with pairing-code auth, LAN discovery |
+| `crates/app` | service, HTTP API, MCP, CLI, teleprompter, and on Windows the tray, panel, hotkeys and select mode |

@@ -1,123 +1,112 @@
-//! Pure parsing of transport addresses.
+//! Pure parsing of link addresses.
 //!
 //! ```text
-//! connect:  tcp:HOST:PORT | rfcomm:AA:BB:CC:DD:EE:FF | rfcomm:AA:BB:CC:DD:EE:FF@CHANNEL
-//! listen:   tcp:BIND:PORT | tcp:PORT | rfcomm | rfcomm:CHANNEL
+//! connect:  HOST | HOST:PORT | ws://HOST:PORT        (e.g. 192.168.1.20, laptop.local:47801)
+//! listen:   PORT | ADDR:PORT | ""                    (default 0.0.0.0:47801)
 //! ```
 
 use std::fmt;
 
-pub const DEFAULT_TCP_PORT: u16 = 47801;
-/// Standard bluestream RFCOMM channel, used on every OS unless overridden.
-pub const DEFAULT_RFCOMM_CHANNEL: u8 = 22;
+/// Port the peer link listens on unless configured otherwise.
+pub const DEFAULT_LINK_PORT: u16 = 47801;
+/// URL path of the peer link (a different path is rejected).
+pub const LINK_PATH: &str = "/bluestream/v1/link";
 
-/// A 48-bit Bluetooth device address, stored as the u64 Windows uses
-/// (most significant byte first in the textual form).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct BtAddr(pub u64);
-
-impl BtAddr {
-    pub fn parse(s: &str) -> Result<BtAddr, String> {
-        let parts: Vec<&str> = s.split([':', '-']).collect();
-        let bytes: Option<Vec<u8>> = (parts.len() == 6)
-            .then(|| {
-                parts
-                    .iter()
-                    .map(|p| {
-                        (p.len() == 2)
-                            .then(|| u8::from_str_radix(p, 16).ok())
-                            .flatten()
-                    })
-                    .collect()
-            })
-            .flatten();
-        bytes
-            .map(|b| {
-                BtAddr(
-                    b.iter()
-                        .fold(0u64, |acc, byte| (acc << 8) | u64::from(*byte)),
-                )
-            })
-            .ok_or_else(|| format!("invalid Bluetooth address {s:?} (expected AA:BB:CC:DD:EE:FF)"))
-    }
-
-    /// Bytes most-significant first, as written.
-    pub fn bytes(self) -> [u8; 6] {
-        let b = self.0.to_be_bytes();
-        [b[2], b[3], b[4], b[5], b[6], b[7]]
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Endpoint {
+    pub host: String,
+    pub port: u16,
 }
 
-impl fmt::Display for BtAddr {
+impl fmt::Display for Endpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let b = self.bytes();
-        write!(
-            f,
-            "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
-            b[0], b[1], b[2], b[3], b[4], b[5]
-        )
+        if self.host.contains(':') {
+            write!(f, "[{}]:{}", self.host, self.port)
+        } else {
+            write!(f, "{}:{}", self.host, self.port)
+        }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Endpoint {
-    Tcp(String),
-    /// `channel: None` = look the service up via SDP (Windows) or use the default channel (Linux).
-    Rfcomm {
-        address: BtAddr,
-        channel: Option<u8>,
-    },
+pub struct ListenSpec {
+    pub bind: String,
+    pub port: u16,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ListenSpec {
-    Tcp(String),
-    /// `channel: None` = any free channel (Windows, advertised via SDP) or the default (Linux).
-    Rfcomm {
-        channel: Option<u8>,
-    },
+impl fmt::Display for ListenSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.bind, self.port)
+    }
 }
 
-fn parse_channel(s: &str) -> Result<u8, String> {
-    s.parse::<u8>()
+fn parse_port(s: &str) -> Result<u16, String> {
+    s.parse::<u16>()
         .ok()
-        .filter(|c| (1..=30).contains(c))
-        .ok_or_else(|| format!("invalid RFCOMM channel {s:?} (expected 1-30)"))
+        .filter(|p| *p != 0)
+        .ok_or_else(|| format!("invalid port {s:?}"))
+}
+
+fn valid_host(h: &str) -> bool {
+    !h.is_empty()
+        && h.chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".-_:".contains(c))
+}
+
+/// Split `host[:port]`, also accepting `[ipv6]:port`.
+fn split_host_port(s: &str) -> Result<(String, Option<u16>), String> {
+    match s.strip_prefix('[') {
+        Some(rest) => {
+            let (host, after) = rest.split_once(']').ok_or("missing ']' in IPv6 address")?;
+            match after.strip_prefix(':') {
+                Some(p) => Ok((host.to_owned(), Some(parse_port(p)?))),
+                None if after.is_empty() => Ok((host.to_owned(), None)),
+                None => Err(format!("unexpected {after:?} after IPv6 address")),
+            }
+        }
+        // A bare IPv6 address has several colons and no port.
+        None if s.matches(':').count() > 1 => Ok((s.to_owned(), None)),
+        None => match s.rsplit_once(':') {
+            Some((h, p)) => Ok((h.to_owned(), Some(parse_port(p)?))),
+            None => Ok((s.to_owned(), None)),
+        },
+    }
 }
 
 pub fn parse_endpoint(spec: &str) -> Result<Endpoint, String> {
-    match spec.split_once(':') {
-        Some(("tcp", addr)) if addr.contains(':') => Ok(Endpoint::Tcp(addr.to_owned())),
-        Some(("tcp", host)) => Ok(Endpoint::Tcp(format!("{host}:{DEFAULT_TCP_PORT}"))),
-        Some(("rfcomm", rest)) => {
-            let (addr, channel) = match rest.split_once('@') {
-                Some((a, c)) => (a, Some(parse_channel(c)?)),
-                None => (rest, None),
-            };
-            Ok(Endpoint::Rfcomm {
-                address: BtAddr::parse(addr)?,
-                channel,
-            })
-        }
-        _ => Err(format!(
-            "unknown endpoint {spec:?}; use tcp:HOST:PORT or rfcomm:AA:BB:CC:DD:EE:FF[@CHANNEL]"
-        )),
+    let s = spec.trim();
+    let s = s.strip_prefix("ws://").unwrap_or(s);
+    let s = s.split('/').next().unwrap_or(s);
+    let (host, port) = split_host_port(s)?;
+    if !valid_host(&host) {
+        return Err(format!(
+            "invalid address {spec:?}; use an IP or hostname like 192.168.1.20 or laptop.local"
+        ));
     }
+    Ok(Endpoint {
+        host,
+        port: port.unwrap_or(DEFAULT_LINK_PORT),
+    })
 }
 
 pub fn parse_listen(spec: &str) -> Result<ListenSpec, String> {
-    match spec.split_once(':').unwrap_or((spec, "")) {
-        ("tcp", "") => Ok(ListenSpec::Tcp(format!("0.0.0.0:{DEFAULT_TCP_PORT}"))),
-        ("tcp", addr) if addr.contains(':') => Ok(ListenSpec::Tcp(addr.to_owned())),
-        ("tcp", port) => port
-            .parse::<u16>()
-            .map(|p| ListenSpec::Tcp(format!("0.0.0.0:{p}")))
-            .map_err(|_| format!("invalid port {port:?}")),
-        ("rfcomm", "") => Ok(ListenSpec::Rfcomm { channel: None }),
-        ("rfcomm", c) => parse_channel(c).map(|c| ListenSpec::Rfcomm { channel: Some(c) }),
-        _ => Err(format!(
-            "unknown listen spec {spec:?}; use tcp[:PORT] or rfcomm[:CHANNEL]"
-        )),
+    match spec.trim() {
+        "" => Ok(ListenSpec {
+            bind: "0.0.0.0".into(),
+            port: DEFAULT_LINK_PORT,
+        }),
+        s if s.chars().all(|c| c.is_ascii_digit()) => Ok(ListenSpec {
+            bind: "0.0.0.0".into(),
+            port: parse_port(s)?,
+        }),
+        s => match split_host_port(s)? {
+            (bind, Some(port)) if valid_host(&bind) => Ok(ListenSpec { bind, port }),
+            (bind, None) if valid_host(&bind) => Ok(ListenSpec {
+                bind,
+                port: DEFAULT_LINK_PORT,
+            }),
+            _ => Err(format!("invalid listen address {s:?}")),
+        },
     }
 }
 
@@ -126,57 +115,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bt_addr_roundtrip() {
-        let a = BtAddr::parse("00:1A:7d:da:71:13").unwrap();
-        assert_eq!(a.0, 0x001A_7DDA_7113);
-        assert_eq!(a.to_string(), "00:1A:7D:DA:71:13");
-        assert!(BtAddr::parse("00:1A:7D:DA:71").is_err());
-        assert!(BtAddr::parse("00:1A:7D:DA:71:1").is_err());
-        assert!(BtAddr::parse("zz:1A:7D:DA:71:13").is_err());
-    }
-
-    #[test]
     fn endpoints() {
         assert_eq!(
-            parse_endpoint("tcp:10.0.0.2:9000"),
-            Ok(Endpoint::Tcp("10.0.0.2:9000".into()))
-        );
-        assert_eq!(
-            parse_endpoint("tcp:laptop-b"),
-            Ok(Endpoint::Tcp(format!("laptop-b:{DEFAULT_TCP_PORT}")))
-        );
-        assert_eq!(
-            parse_endpoint("rfcomm:00:1A:7D:DA:71:13@5"),
-            Ok(Endpoint::Rfcomm {
-                address: BtAddr(0x001A_7DDA_7113),
-                channel: Some(5)
+            parse_endpoint("192.168.1.20"),
+            Ok(Endpoint {
+                host: "192.168.1.20".into(),
+                port: DEFAULT_LINK_PORT
             })
         );
-        assert!(parse_endpoint("rfcomm:00:1A:7D:DA:71:13@99").is_err());
-        assert!(parse_endpoint("carrier-pigeon:x").is_err());
+        assert_eq!(
+            parse_endpoint(" laptop.local:9000 "),
+            Ok(Endpoint {
+                host: "laptop.local".into(),
+                port: 9000
+            })
+        );
+        assert_eq!(
+            parse_endpoint("ws://10.0.0.2:47801/bluestream/v1/link").map(|e| e.port),
+            Ok(47801)
+        );
+        assert_eq!(
+            parse_endpoint("[fe80::1]:5000").map(|e| e.to_string()),
+            Ok("[fe80::1]:5000".into())
+        );
+        assert!(parse_endpoint("").is_err());
+        assert!(parse_endpoint("host:0").is_err());
+        assert!(parse_endpoint("bad host").is_err());
     }
 
     #[test]
     fn listen_specs() {
         assert_eq!(
-            parse_listen("rfcomm"),
-            Ok(ListenSpec::Rfcomm { channel: None })
+            parse_listen(""),
+            Ok(ListenSpec {
+                bind: "0.0.0.0".into(),
+                port: DEFAULT_LINK_PORT
+            })
         );
+        assert_eq!(parse_listen("9000").map(|l| l.port), Ok(9000));
         assert_eq!(
-            parse_listen("rfcomm:22"),
-            Ok(ListenSpec::Rfcomm { channel: Some(22) })
+            parse_listen("127.0.0.1:9000"),
+            Ok(ListenSpec {
+                bind: "127.0.0.1".into(),
+                port: 9000
+            })
         );
-        assert_eq!(
-            parse_listen("tcp:9000"),
-            Ok(ListenSpec::Tcp("0.0.0.0:9000".into()))
-        );
-        assert_eq!(
-            parse_listen("tcp:127.0.0.1:0"),
-            Ok(ListenSpec::Tcp("127.0.0.1:0".into()))
-        );
-        assert_eq!(
-            parse_listen("tcp"),
-            Ok(ListenSpec::Tcp(format!("0.0.0.0:{DEFAULT_TCP_PORT}")))
-        );
+        assert!(parse_listen("x y").is_err());
     }
 }

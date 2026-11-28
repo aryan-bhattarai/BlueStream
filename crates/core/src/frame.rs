@@ -39,8 +39,21 @@ pub enum Frame {
     Pong {
         nonce: u64,
     },
+    /// Live, best-effort piece of a message being written (not stored, not
+    /// acked). The finished text follows as a normal `Data` frame whose
+    /// message id equals `stream_id`.
+    Chunk {
+        stream_id: MessageId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<MessageId>,
+        seq: u64,
+        text: String,
+    },
     Bye,
 }
+
+/// Largest piece of text in one `Chunk` frame.
+pub const MAX_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum FrameError {
@@ -48,16 +61,19 @@ pub enum FrameError {
     Malformed(String),
     #[error("device name too long")]
     NameTooLong,
+    #[error("stream chunk too large")]
+    ChunkTooLarge,
 }
 
-pub fn encode_frame(frame: &Frame) -> Vec<u8> {
+/// One frame = one JSON text (sent as one WebSocket text message).
+pub fn encode_frame(frame: &Frame) -> String {
     // Serializing these types cannot fail: all map keys are strings and no
     // custom Serialize impl returns an error.
-    serde_json::to_vec(frame).unwrap_or_default()
+    serde_json::to_string(frame).unwrap_or_default()
 }
 
-pub fn decode_frame(bytes: &[u8]) -> Result<Frame, FrameError> {
-    serde_json::from_slice::<Frame>(bytes)
+pub fn decode_frame(text: impl AsRef<[u8]>) -> Result<Frame, FrameError> {
+    serde_json::from_slice::<Frame>(text.as_ref())
         .map_err(|e| FrameError::Malformed(e.to_string()))
         .and_then(check_frame)
 }
@@ -65,6 +81,7 @@ pub fn decode_frame(bytes: &[u8]) -> Result<Frame, FrameError> {
 fn check_frame(frame: Frame) -> Result<Frame, FrameError> {
     match &frame {
         Frame::Hello { name, .. } if name.len() > MAX_NAME_LEN => Err(FrameError::NameTooLong),
+        Frame::Chunk { text, .. } if text.len() > MAX_CHUNK_BYTES => Err(FrameError::ChunkTooLarge),
         _ => Ok(frame),
     }
 }
@@ -78,10 +95,7 @@ mod tests {
         let f = Frame::Ack {
             message_id: MessageId::parse("m1").unwrap(),
         };
-        assert_eq!(
-            String::from_utf8(encode_frame(&f)).unwrap(),
-            r#"{"t":"ack","message_id":"m1"}"#
-        );
+        assert_eq!(encode_frame(&f), r#"{"t":"ack","message_id":"m1"}"#);
         assert_eq!(decode_frame(br#"{"t":"bye"}"#), Ok(Frame::Bye));
     }
 
@@ -90,5 +104,10 @@ mod tests {
         assert!(decode_frame(b"\xff\xfe").is_err());
         assert!(decode_frame(br#"{"t":"ack","message_id":"has space"}"#).is_err());
         assert!(decode_frame(br#"{"t":"launch_missiles"}"#).is_err());
+        let big = format!(
+            r#"{{"t":"chunk","stream_id":"s","seq":1,"text":"{}"}}"#,
+            "x".repeat(MAX_CHUNK_BYTES + 1)
+        );
+        assert_eq!(decode_frame(&big), Err(FrameError::ChunkTooLarge));
     }
 }

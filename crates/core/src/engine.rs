@@ -8,13 +8,16 @@
 //!
 //! The shell supplies time and fresh ids, and interprets the returned effects.
 
-use crate::frame::{Frame, ReceiptStatus, MAX_NAME_LEN, PROTOCOL_VERSION};
-use crate::ids::{Content, ConversationId, DeviceId, MessageId, Recipient, Timestamp};
+use crate::frame::{Frame, ReceiptStatus, MAX_CHUNK_BYTES, MAX_NAME_LEN, PROTOCOL_VERSION};
+use crate::ids::{
+    Content, ConversationId, DeviceId, MessageId, Recipient, Timestamp, MAX_CONTENT_BYTES,
+};
 use crate::lifecycle::{self, Event, FailureReason, Status};
 use crate::message::{validate_metadata, Message, MessageError, MessageKind, Metadata};
 use crate::retry::{delay_for, Backoff};
 use crate::store::{self, Direction, Record, Retention, Store, StoreError};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,8 +95,32 @@ pub struct State {
     pub link: Link,
     pub store: Store,
     pub last_peer: Option<Peer>,
+    /// Outgoing streams being written (live text not yet sent as a message).
+    pub streams: BTreeMap<MessageId, OpenStream>,
     next_seq: u64,
     ping_nonce: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenStream {
+    pub reply_to: Option<MessageId>,
+    pub text: String,
+    pub next_seq: u64,
+    pub last_activity: Timestamp,
+}
+
+/// Open streams idle longer than this are discarded.
+pub const STREAM_IDLE_MS: u64 = 30 * 60 * 1000;
+
+/// A live piece of streamed text (incoming from the peer, or our own outgoing).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamPiece {
+    pub stream_id: MessageId,
+    pub direction: Direction,
+    pub sender: DeviceId,
+    pub reply_to: Option<MessageId>,
+    pub seq: u64,
+    pub text: String,
 }
 
 pub fn init(config: EngineConfig) -> State {
@@ -117,6 +144,7 @@ pub fn restore(config: EngineConfig, store: Store) -> State {
         link: Link::Down,
         store,
         last_peer: None,
+        streams: BTreeMap::new(),
         next_seq,
         ping_nonce: 0,
     }
@@ -194,6 +222,8 @@ pub enum Effect {
     },
     LinkChanged(LinkView),
     Notice(Notice),
+    /// Live streamed text to show (teleprompter); not stored.
+    Stream(StreamPiece),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -233,6 +263,14 @@ pub enum EngineError {
     Message(#[from] MessageError),
     #[error(transparent)]
     Store(#[from] StoreError),
+    #[error("stream {0} is not open")]
+    UnknownStream(MessageId),
+    #[error("stream {0} is already open or used")]
+    StreamExists(MessageId),
+    #[error("stream text is too large")]
+    StreamTooLarge,
+    #[error("stream is empty")]
+    EmptyStream,
 }
 
 type Step = (State, Vec<Effect>);
@@ -378,6 +416,26 @@ fn on_peer_frame(state: State, frame: Frame, now: Timestamp) -> Step {
         }
         Frame::Ping { nonce } => (state, vec![Effect::Send(Frame::Pong { nonce })]),
         Frame::Pong { .. } => (state, vec![]),
+        Frame::Chunk {
+            stream_id,
+            reply_to,
+            seq,
+            text,
+        } => {
+            let sender = match &state.link {
+                Link::Up { peer, .. } => peer.id.clone(),
+                _ => return (state, vec![]),
+            };
+            let piece = StreamPiece {
+                stream_id,
+                direction: Direction::Inbound,
+                sender,
+                reply_to,
+                seq,
+                text,
+            };
+            (state, vec![Effect::Stream(piece)])
+        }
         Frame::Bye => (state, vec![Effect::CloseLink]),
     }
 }
@@ -459,6 +517,12 @@ fn on_ack_timeout(state: State, id: &MessageId, attempts: u32, now: Timestamp) -
 }
 
 fn on_tick(state: State, now: Timestamp) -> Step {
+    let streams = state
+        .streams
+        .into_iter()
+        .filter(|(_, s)| now.since(s.last_activity) <= STREAM_IDLE_MS)
+        .collect();
+    let state = State { streams, ..state };
     let cfg = state.config.clone();
     let (state, link_effects) = match &state.link {
         Link::Up { last_rx, .. } if now.since(*last_rx) > cfg.liveness_timeout_ms => (
@@ -663,6 +727,153 @@ pub fn mark(
             .ok_or(EngineError::UnknownMessage(id.clone()))
     });
     (state, result)
+}
+
+// ---- streams -------------------------------------------------------------
+//
+// A stream is a message delivered while it is being written: `stream_append`
+// sends best-effort `Chunk` frames for live display, and `stream_finish` sends
+// the accumulated text as an ordinary (reliable, acked) message whose id is the
+// stream id, so viewers can replace the live text with the final one.
+
+/// Start a stream. `reply_to` must be an incoming message, as for replies.
+pub fn stream_open(
+    state: State,
+    stream_id: MessageId,
+    reply_to: Option<MessageId>,
+    now: Timestamp,
+) -> Outcome<()> {
+    let check =
+        if state.streams.contains_key(&stream_id) || store::is_known(&state.store, &stream_id) {
+            Err(EngineError::StreamExists(stream_id.clone()))
+        } else {
+            match &reply_to {
+                Some(to) => match store::get(&state.store, to) {
+                    None => Err(EngineError::UnknownMessage(to.clone())),
+                    Some(r) if r.direction != Direction::Inbound => {
+                        Err(EngineError::NotInbound(to.clone()))
+                    }
+                    Some(_) => Ok(()),
+                },
+                None => Ok(()),
+            }
+        };
+    match check {
+        Err(e) => (state, Err(e)),
+        Ok(()) => {
+            let mut streams = state.streams;
+            streams.insert(
+                stream_id,
+                OpenStream {
+                    reply_to,
+                    text: String::new(),
+                    next_seq: 1,
+                    last_activity: now,
+                },
+            );
+            (State { streams, ..state }, Ok(()))
+        }
+    }
+}
+
+/// Add text to an open stream: shown locally and, if connected, live on the peer.
+pub fn stream_append(
+    state: State,
+    stream_id: &MessageId,
+    text: &str,
+    now: Timestamp,
+) -> Outcome<Vec<Effect>> {
+    let Some(open) = state.streams.get(stream_id).cloned() else {
+        return (state, Err(EngineError::UnknownStream(stream_id.clone())));
+    };
+    if text.len() > MAX_CHUNK_BYTES || open.text.len() + text.len() > MAX_CONTENT_BYTES {
+        return (state, Err(EngineError::StreamTooLarge));
+    }
+    let seq = open.next_seq;
+    let piece = StreamPiece {
+        stream_id: stream_id.clone(),
+        direction: Direction::Outbound,
+        sender: state.config.device_id.clone(),
+        reply_to: open.reply_to.clone(),
+        seq,
+        text: text.to_owned(),
+    };
+    let chunk = Frame::Chunk {
+        stream_id: stream_id.clone(),
+        reply_to: open.reply_to.clone(),
+        seq,
+        text: text.to_owned(),
+    };
+    let effects = match state.link {
+        Link::Up { .. } => vec![Effect::Stream(piece), Effect::Send(chunk)],
+        _ => vec![Effect::Stream(piece)],
+    };
+    let updated = OpenStream {
+        text: open.text + text,
+        next_seq: seq + 1,
+        last_activity: now,
+        ..open
+    };
+    let mut streams = state.streams;
+    streams.insert(stream_id.clone(), updated);
+    (State { streams, ..state }, Ok(effects))
+}
+
+/// Close a stream and send its text (or `replace_with`) as a normal message.
+pub fn stream_finish(
+    state: State,
+    stream_id: &MessageId,
+    replace_with: Option<Content>,
+    metadata: Metadata,
+    conversation_id: ConversationId,
+    now: Timestamp,
+) -> Outcome<(Vec<Effect>, Record)> {
+    let Some(open) = state.streams.get(stream_id).cloned() else {
+        return (state, Err(EngineError::UnknownStream(stream_id.clone())));
+    };
+    let content = match replace_with {
+        Some(c) => Ok(c),
+        None => Content::parse(open.text.clone()).map_err(|e| EngineError::Message(e.into())),
+    };
+    let content = match content {
+        Ok(c) if c.as_str().trim().is_empty() => Err(EngineError::EmptyStream),
+        other => other,
+    };
+    let content = match content {
+        Ok(c) => c,
+        Err(e) => return (state, Err(e)),
+    };
+    let kind = match open.reply_to.clone() {
+        Some(to) => DraftKind::Reply { to },
+        None => DraftKind::Request {
+            conversation_id: None,
+        },
+    };
+    let mut streams = state.streams;
+    streams.remove(stream_id);
+    let ids = FreshIds {
+        message_id: stream_id.clone(),
+        conversation_id,
+    };
+    let (state, result) = submit(
+        State { streams, ..state },
+        Draft {
+            kind,
+            content,
+            metadata,
+        },
+        ids,
+        now,
+    );
+    match result {
+        Ok(ok) => (state, Ok(ok)),
+        Err(e) => {
+            // Keep the stream open so the caller can retry.
+            let mut streams = state.streams;
+            streams.insert(stream_id.clone(), open);
+            (State { streams, ..state }, Err(e))
+        }
+    }
 }
 
 // ---- helpers -------------------------------------------------------------

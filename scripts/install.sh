@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Install bluestream for the current Linux user (headless service + CLI).
 #
-#   scripts/install.sh                                   # wait for a connection over Bluetooth
-#   scripts/install.sh --mode connect --address rfcomm:AA:BB:CC:DD:EE:FF
+#   scripts/install.sh                                   # wait for the other computer to connect
+#   scripts/install.sh --mode connect --address 192.168.1.20 --code ABCD-EFGH
 #   scripts/install.sh --name "My laptop" --no-service   # just install the binaries
 #   scripts/install.sh --uninstall
 #
@@ -27,7 +27,7 @@ while [ $# -gt 0 ]; do
       echo "bluestream uninstalled (data kept in ~/.config/bluestream)."
       exit 0 ;;
     --no-service) SERVICE=0; shift ;;
-    --mode|--address|--name|--device-id|--api-port) ARGS+=("$1" "$2"); shift 2 ;;
+    --mode|--address|--code|--port|--name|--device-id|--api-port|--prompter|--prompter-port) ARGS+=("$1" "$2"); shift 2 ;;
     -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
@@ -61,7 +61,8 @@ if [ "$SERVICE" = 1 ] && systemctl --user show-environment >/dev/null 2>&1; then
   cat > "$UNIT" <<UNITEOF
 [Unit]
 Description=bluestream text bridge
-After=bluetooth.target
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 ExecStart=$PREFIX/bluestream --headless
@@ -79,4 +80,7 @@ elif [ "$SERVICE" = 1 ]; then
   echo "systemd --user is not available; start it yourself:  $PREFIX/bluestream --headless &"
 fi
 case ":$PATH:" in *":$PREFIX:"*) ;; *) echo "Add $PREFIX to your PATH to use bluestream-cli." ;; esac
+"$PREFIX/bluestream-cli" pair 2>/dev/null || true
+echo "Teleprompter link:  bluestream-cli prompter"
 echo "Agents:  bluestream-cli setup-agent"
+echo "Firewall: allow TCP 47801-47802 and UDP 47803 on your LAN if they are blocked (e.g. firewall-cmd)."

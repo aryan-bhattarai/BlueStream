@@ -72,7 +72,7 @@ fn sent(effects: &[Effect]) -> Vec<Frame> {
 }
 /// Frames cross the "wire" through the real codec.
 fn wire(f: &Frame) -> Frame {
-    decode_frame(&encode_frame(f)).unwrap()
+    decode_frame(encode_frame(f)).unwrap()
 }
 fn feed(state: State, frames: &[Frame], now: Timestamp) -> (State, Vec<Effect>) {
     frames.iter().fold((state, vec![]), |(s, mut acc), f| {
@@ -95,6 +95,117 @@ fn connect(a: State, b: State, now: Timestamp) -> (State, State, Vec<Effect>, Ve
     let (b, eb2) = feed(b, &sent(&ea), now);
     let (a, ea2) = feed(a, &sent(&eb), now);
     (a, b, ea2, eb2)
+}
+
+fn pieces(effects: &[Effect]) -> Vec<engine::StreamPiece> {
+    effects
+        .iter()
+        .filter_map(|e| {
+            if let Effect::Stream(p) = e {
+                Some(p.clone())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn streamed_reply_is_shown_live_then_delivered_as_one_message() {
+    let (a, b, _, _) = connect(engine_for("a"), engine_for("b"), t(1));
+    // A asks; B receives.
+    let (_a, ea, _) = submit_ok(a, request("question?"), ids("q"), t(2));
+    let (b, _) = feed(b, &sent(&ea), t(3));
+    let (a, _) = (_a, ());
+
+    // B streams the answer in pieces.
+    let sid = mid("s-1");
+    let (b, r) = engine::stream_open(b, sid.clone(), Some(mid("m-q")), t(4));
+    r.unwrap();
+    let (b, r) = engine::stream_append(b, &sid, "Hello, ", t(5));
+    let e1 = r.unwrap();
+    let (b, r) = engine::stream_append(b, &sid, "world.", t(6));
+    let e2 = r.unwrap();
+    assert_eq!(
+        pieces(&e1)[0].direction,
+        Direction::Outbound,
+        "own teleprompter sees it too"
+    );
+
+    // A sees each piece live, in order, attributed to B.
+    let (a, ea1) = feed(a, &sent(&e1), t(5));
+    let (a, ea2) = feed(a, &sent(&e2), t(6));
+    let live: Vec<_> = pieces(&ea1).into_iter().chain(pieces(&ea2)).collect();
+    assert_eq!(
+        live.iter().map(|p| p.text.as_str()).collect::<String>(),
+        "Hello, world."
+    );
+    assert!(live.iter().all(|p| p.sender == dev("b")
+        && p.direction == Direction::Inbound
+        && p.reply_to == Some(mid("m-q"))));
+    assert_eq!(live.iter().map(|p| p.seq).collect::<Vec<_>>(), [1, 2]);
+    assert_eq!(store::len(&a.store), 1, "live pieces are not stored");
+
+    // Finishing sends the whole text as one reliable reply with the stream's id.
+    let (b, r) = engine::stream_finish(
+        b,
+        &sid,
+        None,
+        Metadata::new(),
+        ConversationId::parse("c-x").unwrap(),
+        t(7),
+    );
+    let (ef, rec) = r.unwrap();
+    assert_eq!(rec.message.id, sid);
+    assert_eq!(
+        rec.message.kind,
+        MessageKind::Response {
+            correlation_id: mid("m-q")
+        }
+    );
+    assert!(b.streams.is_empty());
+    let (a, ea3) = feed(a, &sent(&ef), t(8));
+    assert!(ea3.iter().any(
+        |e| matches!(e, Effect::Incoming(r) if r.message.content.as_str() == "Hello, world.")
+    ));
+    assert_eq!(store::len(&a.store), 2);
+}
+
+#[test]
+fn stream_errors_are_values() {
+    let a = engine_for("a");
+    let (a, r) = engine::stream_append(a, &mid("nope"), "x", t(1));
+    assert!(matches!(r, Err(engine::EngineError::UnknownStream(_))));
+    let (a, r) = engine::stream_open(a, mid("s"), Some(mid("missing")), t(1));
+    assert!(matches!(r, Err(engine::EngineError::UnknownMessage(_))));
+    let (a, r) = engine::stream_open(a, mid("s"), None, t(1));
+    r.unwrap();
+    let (a, r) = engine::stream_open(a, mid("s"), None, t(1));
+    assert!(matches!(r, Err(engine::EngineError::StreamExists(_))));
+    let (a, r) = engine::stream_finish(
+        a,
+        &mid("s"),
+        None,
+        Metadata::new(),
+        ConversationId::parse("c").unwrap(),
+        t(2),
+    );
+    assert!(matches!(r, Err(engine::EngineError::EmptyStream)));
+    assert!(
+        a.streams.contains_key(&mid("s")),
+        "a failed finish keeps the stream open"
+    );
+    // Offline: appending still shows locally but sends nothing.
+    let (a, r) = engine::stream_append(a, &mid("s"), "hi", t(3));
+    assert!(sent(&r.unwrap()).is_empty());
+    // Idle streams expire on tick.
+    let (a, _) = engine::step(
+        a,
+        Input::Tick {
+            now: t(3 + engine::STREAM_IDLE_MS + 1),
+        },
+    );
+    assert!(a.streams.is_empty());
 }
 
 #[test]

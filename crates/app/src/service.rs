@@ -1,6 +1,6 @@
-//! The background service: owns the engine state, the link, and history
-//! persistence. Everything else (UI, tray, HTTP API, select mode) talks to it
-//! through a cloneable [`Service`] handle.
+//! The background service: owns the engine state, the link to the other
+//! computer, and history persistence. Everything else (UI, tray, HTTP API,
+//! teleprompter, select mode) talks to it through a cloneable [`Service`].
 //!
 //! Concurrency model: a single engine-loop thread is the only writer of the
 //! engine state. After every step it publishes an immutable [`Snapshot`]
@@ -9,15 +9,14 @@
 
 use bluestream_core::connection::{self, ConnAction, ConnEvent, ConnState};
 use bluestream_core::engine::{
-    self, Draft, Effect, EngineConfig, FreshIds, Input, LinkView, State,
+    self, Draft, Effect, EngineConfig, FreshIds, Input, LinkView, State, StreamPiece,
 };
-use bluestream_core::frame::{decode_frame, Frame, ReceiptStatus};
-use bluestream_core::framing::{self, Decoder};
-use bluestream_core::ids::{ConversationId, DeviceId, MessageId, Timestamp};
+use bluestream_core::frame::{decode_frame, encode_frame, Frame, ReceiptStatus};
+use bluestream_core::ids::{Content, ConversationId, DeviceId, MessageId, Timestamp};
+use bluestream_core::message::Metadata;
 use bluestream_core::retry::Backoff;
 use bluestream_core::store::{self, Direction, Record};
-use bluestream_transport::{self as transport, Closer, Endpoint, Link, ListenSpec};
-use std::io::{Read, Write};
+use bluestream_transport::{self as transport, Closer, Endpoint, Link, LinkEvent, ListenSpec};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -27,8 +26,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
 pub enum Role {
-    Dial(Endpoint),
-    Listen(ListenSpec),
+    Dial { endpoint: Endpoint, code: String },
+    Listen { spec: ListenSpec, code: String },
 }
 
 #[derive(Debug, Clone)]
@@ -48,7 +47,7 @@ pub struct Snapshot {
     /// Oldest first.
     pub records: Vec<Record>,
     pub unread: usize,
-    /// Latest transport-level note ("listening on…", "connect failed: …").
+    /// Latest transport-level note ("waiting for connection…", "connect failed: …").
     pub transport_note: String,
     pub role: String,
 }
@@ -60,10 +59,12 @@ impl Snapshot {
 }
 
 type Listener = Box<dyn Fn(&Snapshot, &[Record]) + Send + Sync>;
+type StreamListener = Box<dyn Fn(&StreamPiece) + Send + Sync>;
 
 struct Shared {
     snapshot: RwLock<Arc<Snapshot>>,
     listeners: Mutex<Vec<Listener>>,
+    stream_listeners: Mutex<Vec<StreamListener>>,
     last_agent_call_ms: AtomicU64,
 }
 
@@ -79,7 +80,7 @@ enum Event {
     Core(Input),
     Established {
         gen: u64,
-        tx: Sender<Vec<u8>>,
+        tx: Sender<String>,
         close: Closer,
     },
     Frame {
@@ -97,6 +98,21 @@ enum Event {
     Mark {
         id: MessageId,
         status: ReceiptStatus,
+        reply: Reply<Record>,
+    },
+    StreamOpen {
+        reply_to: Option<MessageId>,
+        reply: Reply<MessageId>,
+    },
+    StreamAppend {
+        id: MessageId,
+        text: String,
+        reply: Reply<()>,
+    },
+    StreamFinish {
+        id: MessageId,
+        content: Option<Content>,
+        metadata: Metadata,
         reply: Reply<Record>,
     },
     DropLink,
@@ -120,43 +136,38 @@ fn jitter() -> f64 {
     f64::from(nanos % 1_000) / 1_000.0
 }
 
+fn new_message_id() -> MessageId {
+    MessageId::parse(uuid::Uuid::now_v7().to_string())
+        .unwrap_or_else(|_| unreachable!("uuid is a valid id"))
+}
+
+fn new_conversation_id() -> ConversationId {
+    ConversationId::parse(uuid::Uuid::now_v7().to_string())
+        .unwrap_or_else(|_| unreachable!("uuid is a valid id"))
+}
+
 fn fresh_ids() -> FreshIds {
-    let id = uuid::Uuid::now_v7().to_string();
-    let conv = uuid::Uuid::now_v7().to_string();
     FreshIds {
-        message_id: MessageId::parse(id).unwrap_or_else(|_| unreachable!("uuid is a valid id")),
-        conversation_id: ConversationId::parse(conv)
-            .unwrap_or_else(|_| unreachable!("uuid is a valid id")),
+        message_id: new_message_id(),
+        conversation_id: new_conversation_id(),
     }
 }
 
-fn describe_role(role: &Role) -> String {
+/// Pure: one-line description of the role for status displays.
+pub fn describe_role(role: &Role) -> String {
     match role {
-        Role::Dial(Endpoint::Tcp(a)) => format!("connect tcp:{a}"),
-        Role::Dial(Endpoint::Rfcomm { address, channel }) => {
-            format!(
-                "connect rfcomm:{address}{}",
-                channel.map(|c| format!("@{c}")).unwrap_or_default()
-            )
-        }
-        Role::Listen(ListenSpec::Tcp(a)) => format!("listen tcp:{a}"),
-        Role::Listen(ListenSpec::Rfcomm { channel }) => {
-            format!(
-                "listen rfcomm{}",
-                channel.map(|c| format!(":{c}")).unwrap_or_default()
-            )
-        }
+        Role::Dial { endpoint, .. } => format!("connect to {endpoint}"),
+        Role::Listen { spec, .. } => format!("wait for connections on port {}", spec.port),
     }
 }
 
 /// Pure: build the published view from engine state.
 fn snapshot_of(state: &State, note: &str, role: &str) -> Snapshot {
-    let records: Vec<Record> = store::history(&state.store).into_iter().cloned().collect();
     Snapshot {
         device: state.config.device_id.clone(),
         link: engine::link_view(&state.link),
         unread: store::unread(&state.store).len(),
-        records,
+        records: store::history(&state.store).into_iter().cloned().collect(),
         transport_note: note.to_owned(),
         role: role.to_owned(),
     }
@@ -194,6 +205,7 @@ pub fn start(opts: ServiceOptions) -> Service {
     let shared = Arc::new(Shared {
         snapshot: RwLock::new(Arc::new(snapshot_of(&state, "starting…", &role_text))),
         listeners: Mutex::new(Vec::new()),
+        stream_listeners: Mutex::new(Vec::new()),
         last_agent_call_ms: AtomicU64::new(0),
     });
     let (tx, rx) = channel::<Event>();
@@ -226,6 +238,13 @@ impl Service {
         }
     }
 
+    /// Called for every live stream piece (incoming and our own outgoing).
+    pub fn subscribe_streams(&self, f: impl Fn(&StreamPiece) + Send + Sync + 'static) {
+        if let Ok(mut l) = self.shared.stream_listeners.lock() {
+            l.push(Box::new(f));
+        }
+    }
+
     fn ask<T>(&self, make: impl FnOnce(Reply<T>) -> Event) -> Result<T, String> {
         let (reply, rx) = channel();
         self.tx
@@ -241,6 +260,30 @@ impl Service {
 
     pub fn mark(&self, id: MessageId, status: ReceiptStatus) -> Result<Record, String> {
         self.ask(|reply| Event::Mark { id, status, reply })
+    }
+
+    /// Start streaming a message (optionally as a reply); returns the stream id.
+    pub fn stream_open(&self, reply_to: Option<MessageId>) -> Result<MessageId, String> {
+        self.ask(|reply| Event::StreamOpen { reply_to, reply })
+    }
+
+    pub fn stream_append(&self, id: MessageId, text: String) -> Result<(), String> {
+        self.ask(|reply| Event::StreamAppend { id, text, reply })
+    }
+
+    /// Finish a stream: its text (or `content`) is sent as one normal message.
+    pub fn stream_finish(
+        &self,
+        id: MessageId,
+        content: Option<Content>,
+        metadata: Metadata,
+    ) -> Result<Record, String> {
+        self.ask(|reply| Event::StreamFinish {
+            id,
+            content,
+            metadata,
+            reply,
+        })
     }
 
     pub fn drop_link(&self) {
@@ -282,17 +325,20 @@ fn link_manager(role: Role, events: Sender<Event>) {
         let _ = events.send(Event::Note(s));
     };
     let mut listener = match &role {
-        Role::Listen(spec) => match transport::listen(spec) {
+        Role::Listen { spec, code } => match transport::listen(spec, code) {
             Ok(l) => {
-                note(format!("waiting for connection on {}", l.description));
+                note(format!(
+                    "waiting for the other computer on port {}",
+                    spec.port
+                ));
                 Some(l)
             }
             Err(e) => {
-                note(format!("cannot listen: {e}"));
+                note(format!("cannot listen on port {}: {e}", spec.port));
                 return;
             }
         },
-        Role::Dial(_) => None,
+        Role::Dial { .. } => None,
     };
     let policy = Backoff {
         max_ms: 10_000,
@@ -305,17 +351,16 @@ fn link_manager(role: Role, events: Sender<Event>) {
         let event = match action {
             ConnAction::Connect => {
                 let attempt = match (&role, listener.as_mut()) {
-                    (Role::Dial(ep), _) => transport::connect(ep),
-                    (Role::Listen(_), Some(l)) => transport::accept(l),
-                    (Role::Listen(_), None) => return,
+                    (Role::Dial { endpoint, code }, _) => transport::connect(endpoint, code),
+                    (Role::Listen { .. }, Some(l)) => transport::accept(l),
+                    (Role::Listen { .. }, None) => return,
                 };
                 match attempt {
                     Ok(link) => {
                         gen += 1;
                         note(format!("linked with {}", link.peer));
                         state = connection::step(state, ConnEvent::Established, policy, jitter()).0;
-                        let closed = start_link(link, gen, events.clone());
-                        let _ = closed.recv();
+                        pump_link(link, gen, &events);
                         let _ = events.send(Event::Lost { gen });
                         note("link lost — reconnecting".into());
                         ConnEvent::Lost
@@ -336,58 +381,51 @@ fn link_manager(role: Role, events: Sender<Event>) {
     }
 }
 
-fn start_link(link: Link, gen: u64, events: Sender<Event>) -> Receiver<()> {
-    let Link {
-        mut reader,
-        mut writer,
-        close,
-        ..
-    } = link;
-    let (bytes_tx, bytes_rx) = channel::<Vec<u8>>();
-    let (closed_tx, closed_rx) = channel::<()>();
-
-    let writer_close = close.clone();
-    thread::spawn(move || {
-        let failed = bytes_rx
-            .into_iter()
-            .any(|b| writer.write_all(&b).and_then(|()| writer.flush()).is_err());
-        if failed {
-            writer_close();
-        }
-    });
+/// Forward a link's frames to the engine until it closes.
+fn pump_link(link: Link, gen: u64, events: &Sender<Event>) {
+    let Link { tx, rx, close, .. } = link;
     let _ = events.send(Event::Established {
         gen,
-        tx: bytes_tx,
+        tx,
         close: close.clone(),
     });
-    thread::spawn(move || {
-        let mut buf = vec![0u8; 16 * 1024];
-        let mut decoder = Decoder::default();
-        loop {
-            let n = match reader.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => n,
-            };
-            match framing::feed(decoder, &buf[..n]) {
-                Ok((next, payloads)) => {
-                    decoder = next;
-                    for frame in payloads.iter().filter_map(|p| decode_frame(p).ok()) {
-                        let _ = events.send(Event::Frame { gen, frame });
-                    }
+    for event in rx {
+        match event {
+            LinkEvent::Frame(text) => match decode_frame(&text) {
+                Ok(frame) => {
+                    let _ = events.send(Event::Frame { gen, frame });
                 }
-                Err(_) => break,
-            }
+                Err(_) => {
+                    // Protocol violation: drop the link (it reconnects).
+                    close();
+                }
+            },
+            LinkEvent::Closed(_) => break,
         }
-        close();
-        let _ = closed_tx.send(());
-    });
-    closed_rx
+    }
 }
 
 struct ActiveLink {
     gen: u64,
-    tx: Sender<Vec<u8>>,
+    tx: Sender<String>,
     close: Closer,
+}
+
+/// Send a command's result to its caller; keep the effects only on success.
+fn answer<T>(
+    reply: Reply<T>,
+    (state, result): engine::Outcome<(Vec<Effect>, T)>,
+) -> (State, Vec<Effect>) {
+    match result {
+        Ok((effects, value)) => {
+            let _ = reply.send(Ok(value));
+            (state, effects)
+        }
+        Err(err) => {
+            let _ = reply.send(Err(err.to_string()));
+            (state, vec![])
+        }
+    }
 }
 
 fn engine_loop(
@@ -436,23 +474,41 @@ fn engine_loop(
                 (state, vec![])
             }
             Event::Submit { draft, reply } => {
-                let (s, r) = engine::submit(state, draft, fresh_ids(), now());
-                let (effects, result) = match r {
-                    Ok((e, rec)) => (e, Ok(rec)),
-                    Err(err) => (vec![], Err(err.to_string())),
-                };
-                let _ = reply.send(result);
-                (s, effects)
+                answer(reply, engine::submit(state, draft, fresh_ids(), now()))
             }
             Event::Mark { id, status, reply } => {
-                let (s, r) = engine::mark(state, &id, status, now());
-                let (effects, result) = match r {
-                    Ok((e, rec)) => (e, Ok(rec)),
-                    Err(err) => (vec![], Err(err.to_string())),
-                };
-                let _ = reply.send(result);
-                (s, effects)
+                answer(reply, engine::mark(state, &id, status, now()))
             }
+            Event::StreamOpen { reply_to, reply } => {
+                let id = new_message_id();
+                let (s, r) = engine::stream_open(state, id.clone(), reply_to, now());
+                let _ = reply.send(r.map(|()| id).map_err(|e| e.to_string()));
+                changed = false;
+                (s, vec![])
+            }
+            Event::StreamAppend { id, text, reply } => {
+                let (s, r) = engine::stream_append(state, &id, &text, now());
+                changed = false;
+                match r {
+                    Ok(e) => {
+                        let _ = reply.send(Ok(()));
+                        (s, e)
+                    }
+                    Err(err) => {
+                        let _ = reply.send(Err(err.to_string()));
+                        (s, vec![])
+                    }
+                }
+            }
+            Event::StreamFinish {
+                id,
+                content,
+                metadata,
+                reply,
+            } => answer(
+                reply,
+                engine::stream_finish(state, &id, content, metadata, new_conversation_id(), now()),
+            ),
             Event::DropLink => {
                 if let Some(l) = &link {
                     (l.close)();
@@ -479,9 +535,9 @@ fn engine_loop(
         dirty |= effects
             .iter()
             .any(|e| matches!(e, Effect::Incoming(_) | Effect::StatusChanged { .. }));
-        effects
-            .into_iter()
-            .for_each(|e| interpret(e, &link, &events_tx));
+        for e in effects {
+            interpret(e, &link, &events_tx, &shared);
+        }
         if changed {
             publish(&shared, snapshot_of(&state, &note, &role), &incoming);
         }
@@ -497,11 +553,11 @@ fn publish(shared: &Shared, snap: Snapshot, incoming: &[Record]) {
     }
 }
 
-fn interpret(effect: Effect, link: &Option<ActiveLink>, events: &Sender<Event>) {
+fn interpret(effect: Effect, link: &Option<ActiveLink>, events: &Sender<Event>, shared: &Shared) {
     match effect {
         Effect::Send(frame) => {
-            if let (Some(l), Ok(bytes)) = (link, bluestream_core::frame_to_bytes(&frame)) {
-                let _ = l.tx.send(bytes);
+            if let Some(l) = link {
+                let _ = l.tx.send(encode_frame(&frame));
             }
         }
         Effect::CloseLink => {
@@ -523,6 +579,11 @@ fn interpret(effect: Effect, link: &Option<ActiveLink>, events: &Sender<Event>) 
                     now: now(),
                 }));
             });
+        }
+        Effect::Stream(piece) => {
+            if let Ok(listeners) = shared.stream_listeners.lock() {
+                listeners.iter().for_each(|f| f(&piece));
+            }
         }
         // Surfaced through the snapshot + subscribers instead.
         Effect::Incoming(_)

@@ -10,6 +10,8 @@ pub mod config;
 pub mod icon;
 pub mod log;
 pub mod mcp;
+pub mod png;
+pub mod prompter;
 pub mod service;
 
 #[cfg(windows)]

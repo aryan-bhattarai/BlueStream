@@ -38,7 +38,7 @@ pub fn clipboard_set(text: &str) -> bool {
         .is_ok()
 }
 
-/// Open a URI or folder with the shell (e.g. `ms-settings:bluetooth`).
+/// Open a URI or folder with the shell (a URL or a folder path).
 pub fn open_uri(target: &str) {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;

@@ -17,6 +17,12 @@ USAGE:
   bluestream-cli read <message_id>      mark read
   bluestream-cli done <message_id>      mark processed
   bluestream-cli wait [--reply-to ID] [--timeout SECS]
+  bluestream-cli stream [--reply-to ID] stream stdin live (shows on the other side's
+                                        teleprompter as it arrives), e.g.
+                                        some-command | bluestream-cli stream --reply-to ID
+  bluestream-cli pair                   this computer's address + pairing code
+  bluestream-cli discover               bluestream computers found on the network
+  bluestream-cli prompter               teleprompter link to open on a phone
   bluestream-cli mcp                    run as an MCP server on stdio (for AI agents)
   bluestream-cli setup-agent            install the agent skill + register with Claude Code
   bluestream-cli skill                  print the agent skill (for other agent frameworks)
@@ -75,6 +81,89 @@ fn run(args: &[String]) -> Result<(), String> {
         Some(("status", _)) => {
             let s = api()?.get("/v1/status")?;
             println!("{}", serde_json::to_string_pretty(&s).unwrap_or_default());
+            Ok(())
+        }
+        Some(("pair", _)) => {
+            let s = api()?.get("/v1/status")?;
+            println!(
+                "This computer: {}",
+                s["device_name"].as_str().unwrap_or("?")
+            );
+            println!(
+                "Address:       {}",
+                s["link_address"].as_str().unwrap_or("?")
+            );
+            println!(
+                "Pairing code:  {}",
+                s["pairing_code"].as_str().unwrap_or("?")
+            );
+            println!("Mode:          {}", s["role"].as_str().unwrap_or("?"));
+            Ok(())
+        }
+        Some(("discover", _)) => {
+            let found = api()?.get("/v1/discovered")?;
+            let list = found.as_array().cloned().unwrap_or_default();
+            if list.is_empty() {
+                println!("(nothing found yet — the other computer must be running bluestream on the same network)");
+            }
+            list.iter().for_each(|d| {
+                println!(
+                    "{}  {}  ({}){}",
+                    d["address"].as_str().unwrap_or("?"),
+                    d["name"].as_str().unwrap_or("?"),
+                    d["device_id"].as_str().unwrap_or("?"),
+                    if d["accepts"].as_bool().unwrap_or(false) {
+                        ""
+                    } else {
+                        "  [not accepting connections]"
+                    }
+                )
+            });
+            Ok(())
+        }
+        Some(("prompter", _)) => {
+            let s = api()?.get("/v1/status")?;
+            match s["prompter_url"].as_str() {
+                Some(u) => println!("{u}"),
+                None => {
+                    println!("The teleprompter is off (turn it on in Settings or with Ctrl+Alt+T).")
+                }
+            }
+            Ok(())
+        }
+        Some(("stream", rest)) => {
+            let api = api()?;
+            let open = api.post(
+                "/v1/streams",
+                &json!({"reply_to": flag(rest, "--reply-to")}),
+            )?;
+            let id = open["stream_id"]
+                .as_str()
+                .ok_or("stream did not start")?
+                .to_owned();
+            // Forward stdin as it arrives (not line-buffered: tokens show up live).
+            let mut stdin = std::io::stdin().lock();
+            let mut buf = [0u8; 4096];
+            let mut pending: Vec<u8> = Vec::new();
+            loop {
+                let n = stdin.read(&mut buf).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                pending.extend_from_slice(&buf[..n]);
+                // Only send complete UTF-8; keep a split multi-byte char for next time.
+                let valid = match std::str::from_utf8(&pending) {
+                    Ok(_) => pending.len(),
+                    Err(e) => e.valid_up_to(),
+                };
+                if valid > 0 {
+                    let text = String::from_utf8_lossy(&pending[..valid]).into_owned();
+                    api.post(&format!("/v1/streams/{id}/append"), &json!({"text": text}))?;
+                    pending.drain(..valid);
+                }
+            }
+            let r = api.post(&format!("/v1/streams/{id}/finish"), &json!({}))?;
+            println!("{}", line(&r));
             Ok(())
         }
         Some(("send", rest)) => {

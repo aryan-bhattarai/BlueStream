@@ -1,5 +1,5 @@
 //! Procedurally drawn app/tray icon (pure: state → RGBA pixels).
-//! A rounded badge in the status colour with a white Bluetooth-style rune,
+//! A round badge in the status colour with two white arrows (text both ways),
 //! plus a red dot when there are unread messages.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -41,12 +41,14 @@ fn coverage(d: f32, px: f32) -> f32 {
     (0.5 - d / px).clamp(0.0, 1.0)
 }
 
-const RUNE: [((f32, f32), (f32, f32)); 5] = [
-    ((0.50, 0.18), (0.50, 0.82)),
-    ((0.50, 0.18), (0.68, 0.34)),
-    ((0.68, 0.34), (0.33, 0.66)),
-    ((0.33, 0.34), (0.68, 0.66)),
-    ((0.68, 0.66), (0.50, 0.82)),
+/// Two opposing arrows: text flowing both ways.
+const RUNE: [((f32, f32), (f32, f32)); 6] = [
+    ((0.27, 0.38), (0.73, 0.38)),
+    ((0.73, 0.38), (0.61, 0.27)),
+    ((0.73, 0.38), (0.61, 0.49)),
+    ((0.73, 0.62), (0.27, 0.62)),
+    ((0.27, 0.62), (0.39, 0.51)),
+    ((0.27, 0.62), (0.39, 0.73)),
 ];
 
 /// Render a `size`×`size` RGBA image (straight alpha).

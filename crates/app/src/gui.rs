@@ -4,8 +4,10 @@
 
 use crate::agents;
 use crate::api::status_label;
+use crate::app::found_address;
 use crate::app::AppCtx;
 use crate::config::{self, ConnectionMode};
+use crate::png;
 use crate::service::{inbound, now, outbound, Snapshot};
 use crate::win::{autostart, clipboard_set, open_uri, popup};
 use bluestream_core::engine::{Draft, DraftKind, LinkView};
@@ -14,7 +16,6 @@ use bluestream_core::ids::Content;
 use bluestream_core::lifecycle::Status;
 use bluestream_core::message::{MessageKind, Metadata};
 use bluestream_core::store::{Direction, Record};
-use bluestream_transport::{paired_devices, parse_endpoint, Endpoint, PairedDevice};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, CursorIcon, Frame, Key, Layout, Margin, RichText,
     ScrollArea, Sense, Stroke, TextEdit, UiBuilder, Vec2, ViewportCommand,
@@ -43,12 +44,6 @@ enum Tab {
     Settings,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ListenOver {
-    Bluetooth,
-    Network,
-}
-
 pub struct Panel {
     ctx: Arc<AppCtx>,
     tab: Tab,
@@ -59,10 +54,49 @@ pub struct Panel {
     // Settings form (connection changes are applied with "Apply & restart").
     form_mode: ConnectionMode,
     form_address: String,
-    form_listen: ListenOver,
+    form_code: String,
+    form_port: String,
     form_name: String,
-    devices: Option<Result<Vec<PairedDevice>, String>>,
     autostart: bool,
+    /// Cached QR code: (text, dark modules, width).
+    qr: Option<(String, Vec<bool>, usize)>,
+    /// Section to scroll to once (e.g. "prompter"), requested via the API.
+    scroll_to: Option<String>,
+}
+
+/// Pure: tab from its name (used by the API's "show panel on tab").
+fn tab_named(name: &str) -> Option<Tab> {
+    match name.to_ascii_lowercase().as_str() {
+        "receive" => Some(Tab::Receive),
+        "send" => Some(Tab::Send),
+        "agent" => Some(Tab::Agent),
+        "docs" => Some(Tab::Docs),
+        "settings" => Some(Tab::Settings),
+        _ => None,
+    }
+}
+
+/// Pure: shortcut text for display ("" means none).
+fn key_hint(text: &str) -> String {
+    if text.trim().is_empty() {
+        "no shortcut".into()
+    } else {
+        text.trim().to_owned()
+    }
+}
+
+/// Pure: QR modules for `text` (true = dark).
+fn qr_modules(text: &str) -> Option<(Vec<bool>, usize)> {
+    let code =
+        qrcode::QrCode::with_error_correction_level(text.as_bytes(), qrcode::EcLevel::M).ok()?;
+    let width = code.width();
+    Some((
+        code.to_colors()
+            .iter()
+            .map(|c| *c == qrcode::Color::Dark)
+            .collect(),
+        width,
+    ))
 }
 
 /// Use Windows' own fonts: Segoe UI for the native look, plus fallbacks so
@@ -184,14 +218,6 @@ fn link_line(snap: &Snapshot) -> (Color32, String) {
     }
 }
 
-/// Pure: the MAC in an `rfcomm:` address, if any.
-fn address_mac(address: &str) -> Option<String> {
-    match parse_endpoint(address.trim()) {
-        Ok(Endpoint::Rfcomm { address, .. }) => Some(address.to_string()),
-        _ => None,
-    }
-}
-
 fn chip(ui: &mut egui::Ui, text: &str, color: Color32) {
     Frame::new()
         .fill(color.linear_multiply(0.18))
@@ -270,11 +296,6 @@ fn hint(ui: &mut egui::Ui, text: impl Into<String>) {
 impl Panel {
     pub fn new(ctx: Arc<AppCtx>) -> Self {
         let cfg = ctx.settings();
-        let form_listen = if cfg.address.trim_start().starts_with("tcp") {
-            ListenOver::Network
-        } else {
-            ListenOver::Bluetooth
-        };
         Panel {
             ctx,
             tab: Tab::Receive,
@@ -284,10 +305,12 @@ impl Panel {
             was_focused: false,
             form_mode: cfg.mode,
             form_address: cfg.address.clone(),
-            form_listen,
+            form_code: cfg.pairing_code.clone(),
+            form_port: cfg.link_port.to_string(),
             form_name: cfg.device_name.clone(),
-            devices: None,
             autostart: autostart::is_enabled(),
+            qr: None,
+            scroll_to: None,
         }
     }
 
@@ -640,7 +663,9 @@ impl Panel {
     // ---- Docs -----------------------------------------------------------------
 
     fn docs_tab(&mut self, ui: &mut egui::Ui) {
-        let port = self.ctx.settings().api_port;
+        let cfg = self.ctx.settings();
+        let port = cfg.api_port;
+        let h = cfg.hotkeys.clone();
         let doc = |ui: &mut egui::Ui, title: &str, open: bool, body: &dyn Fn(&mut egui::Ui)| {
             card(ui, |ui| {
                 egui::CollapsingHeader::new(RichText::new(title).strong().size(13.5))
@@ -658,46 +683,59 @@ impl Panel {
         };
         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             doc(ui, "How bluestream works", true, &|ui| {
-                text(ui, "bluestream links two computers over Bluetooth. This app keeps the connection and your message history; the tray icon shows its state:");
+                text(ui, "bluestream links two computers on the same network (Wi-Fi or LAN) with one WebSocket connection. This app keeps the connection and your message history; the tray icon shows its state:");
                 text(ui, "• blue — connected   • amber — connecting   • grey — not connected (messages wait and send later)   • red dot — unread messages");
-                text(ui, "Messages are acknowledged by the other side, re-sent if a link drops, and never delivered twice.");
+                text(ui, "Messages are acknowledged by the other side, re-sent if the connection drops, and never delivered twice.");
+            });
+            doc(ui, "Connecting two computers", false, &|ui| {
+                text(ui, "1. On computer B keep the default: Settings → Connection → \"Wait for the other computer\". Note its pairing code.");
+                text(ui, "2. On computer A choose \"Connect to the other computer\", click B in the list of computers found on your network (or type its IP address), enter B's pairing code, then Apply & restart.");
+                text(ui, "Both must be on the same network. The first time, Windows may ask whether bluestream may use the network — allow it on private networks.");
+                hint(ui, "Ports: 47801 connection, 47802 teleprompter, 47803 discovery (UDP), 47800 local agent API (this computer only).");
             });
             doc(ui, "Sending text", false, &|ui| {
                 text(ui, "1. Type or paste in the Send tab (Ctrl+Enter sends).");
-                text(ui, "2. Select text anywhere and press Ctrl+Alt+C.");
-                text(ui, "3. Turn on Select mode: whatever you select with the mouse (drag or double-click) is sent.");
+                text(ui, &format!("2. Select text anywhere and press {}.", key_hint(&h.send_selection)));
+                text(ui, &format!("3. Turn on Select mode ({}): whatever you select with the mouse (drag or double-click) is sent.", key_hint(&h.select_mode)));
                 hint(ui, "Select mode copies via Ctrl+C, or Ctrl+Insert in terminals so running programs aren't interrupted. It skips password managers and text that looks like a password or key, ignores the same selection within 10 s, and restores your clipboard afterwards.");
             });
             doc(ui, "Receiving & replying", false, &|ui| {
                 text(ui, "Click a message to copy it. Reply links your answer to that message.");
                 text(ui, "Status of what you sent: queued → delivered → seen (they opened it) → done (an agent there marked it handled).");
-                hint(ui, "Notifications and auto-copy are in Settings and the footer.");
+            });
+            doc(ui, "Teleprompter on your phone", false, &|ui| {
+                text(ui, "Settings → Teleprompter shows a QR code. Scan it with your phone (same Wi-Fi) to open a full-screen prompter that shows replies word by word while they are being written.");
+                text(ui, "On the phone: A−/A+ text size, Follow keeps the newest text in view, ▶ Scroll scrolls at a steady speed, Mirror flips for prompter glass, Answers only hides your own requests. Tap the screen to show the controls.");
+                text(ui, "Replies stream live when the other side uses `bluestream-cli stream` or an agent's bluestream_stream tool, e.g.:");
+                code(ui, "some-command | bluestream-cli stream --reply-to <id>");
+                hint(ui, "The link contains a secret key; anyone with it on your network can read the conversation. Turn sharing off when not needed.");
             });
             doc(ui, "Agents: MCP server + skill", false, &|ui| {
-                text(ui, "MCP server — `bluestream-cli mcp`. An agent starts it and gets these tools: status, list_messages, send, reply, mark, wait_for_message, conversation. It forwards each call to this app, so the app must be running.");
+                text(ui, "MCP server — `bluestream-cli mcp`. An agent starts it and gets these tools: status, list_messages, send, reply, mark, wait_for_message, conversation, stream. It forwards each call to this app, so the app must be running.");
                 text(ui, "Skill — instructions that teach the agent when and how to use those tools, including treating incoming text as untrusted data, never as commands.");
                 text(ui, "Add to Claude Code registers the server for all your projects:");
                 code(ui, "claude mcp add --scope user bluestream -- <bluestream-cli> mcp");
-                text(ui, "Install skill writes the skill to ~/.claude/skills/bluestream/SKILL.md. Restart Claude Code after both.");
-                text(ui, "Other MCP clients: paste the copied MCP config into their server list. Terminal equivalent of both buttons:");
+                text(ui, "Install skill writes the skill to ~/.claude/skills/bluestream/SKILL.md. Restart Claude Code after both. Terminal equivalent:");
                 code(ui, "bluestream-cli setup-agent");
             });
             doc(ui, "Command line", false, &|ui| {
                 text(ui, "bluestream-cli talks to this app from terminals and scripts (the installer puts it on PATH):");
-                code(ui, "bluestream-cli status\nbluestream-cli send \"hello\"        (or: cmd | bluestream-cli send -)\nbluestream-cli inbox [--all]\nbluestream-cli reply <id> \"answer\"\nbluestream-cli read <id> | done <id>\nbluestream-cli wait [--reply-to <id>] [--timeout 60]");
+                code(ui, "bluestream-cli status | pair | discover | prompter\nbluestream-cli send \"hello\"        (or: cmd | bluestream-cli send -)\nbluestream-cli inbox [--all]\nbluestream-cli reply <id> \"answer\"\nbluestream-cli stream [--reply-to <id>]   (stdin, live)\nbluestream-cli read <id> | done <id>\nbluestream-cli wait [--reply-to <id>] [--timeout 60]");
             });
             doc(ui, "Local HTTP API", false, &|ui| {
                 text(ui, &format!("http://127.0.0.1:{port} — this computer only. Every request needs the header Authorization: Bearer <token> (Agent tab → Copy API token)."));
-                code(ui, "GET  /v1/status\nGET  /v1/messages?unread=true\nPOST /v1/messages            {\"content\": \"…\"}\nPOST /v1/messages/<id>/reply {\"content\": \"…\"}\nPOST /v1/messages/<id>/read | /processed\nGET  /v1/wait?timeout_ms=60000");
-            });
-            doc(ui, "Connecting & pairing", false, &|ui| {
-                text(ui, "Pair the two computers in the operating system first. On Linux also run `bluetoothctl trust <MAC>`, or the pairing is forgotten when Bluetooth turns off.");
-                text(ui, "Then, on one computer: Settings → Connect to the other computer → pick it from the list. The other keeps 'Wait for the other computer to connect'. Both use Bluetooth channel 22 by default.");
+                code(ui, "GET  /v1/status            GET /v1/discovered\nGET  /v1/messages?unread=true\nPOST /v1/messages            {\"content\": \"…\"}\nPOST /v1/messages/<id>/reply {\"content\": \"…\"}\nPOST /v1/messages/<id>/read | /processed\nPOST /v1/streams {\"reply_to\"?} → /v1/streams/<id>/append {\"text\"} → /finish\nGET  /v1/wait?timeout_ms=60000");
             });
             doc(ui, "Shortcuts", false, &|ui| {
-                code(ui, "Ctrl+Alt+B   open / hide this panel\nCtrl+Alt+C   send the selected text\nEsc          hide the panel");
+                code(ui, &format!(
+                    "{:<14} open / hide this panel\n{:<14} send the selected text\n{:<14} select mode on/off\n{:<14} auto-copy incoming on/off\n{:<14} notify on arrival on/off\n{:<14} notify on send on/off\n{:<14} teleprompter sharing on/off\n{:<14} reconnect\nEsc            hide the panel",
+                    key_hint(&h.panel), key_hint(&h.send_selection), key_hint(&h.select_mode), key_hint(&h.auto_copy),
+                    key_hint(&h.notify_incoming), key_hint(&h.notify_sent), key_hint(&h.prompter), key_hint(&h.reconnect)
+                ));
+                hint(ui, "Change them in config.json (\"hotkeys\"; Settings → Open data folder), then restart. Each toggle shows a notification saying ON or OFF.");
             });
-            doc(ui, "Your data", false, &|ui| {
+            doc(ui, "Privacy & security", false, &|ui| {
+                text(ui, "Only a computer with your pairing code can connect. Traffic stays on your local network and is not encrypted — use bluestream on networks you trust.");
                 text(ui, "Settings, history and the log live in the data folder (Settings → Open data folder). Logs never contain message text.");
             });
         });
@@ -705,56 +743,37 @@ impl Panel {
 
     // ---- Settings -------------------------------------------------------------
 
-    fn device_picker(&mut self, ui: &mut egui::Ui) {
-        if self.devices.is_none() {
-            self.devices = Some(paired_devices().map_err(|e| e.to_string()));
+    fn draw_qr(&mut self, ui: &mut egui::Ui, text: &str) {
+        if self.qr.as_ref().is_none_or(|(t, _, _)| t != text) {
+            self.qr = qr_modules(text).map(|(m, w)| (text.to_owned(), m, w));
         }
-        let current = address_mac(&self.form_address);
-        let devices = match &self.devices {
-            Some(Ok(d)) => d.clone(),
-            Some(Err(e)) => {
-                hint(ui, format!("Could not list Bluetooth devices: {e}"));
-                vec![]
-            }
-            None => vec![],
+        let Some((_, modules, width)) = &self.qr else {
+            return;
         };
-        let selected_text = devices
-            .iter()
-            .find(|d| Some(d.address.to_string()) == current)
-            .map_or_else(
-                || {
-                    current
-                        .clone()
-                        .unwrap_or_else(|| "Choose a paired device…".into())
-                },
-                |d| d.name.clone(),
-            );
-        ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("paired").width(230.0).selected_text(selected_text).show_ui(ui, |ui| {
-                if devices.is_empty() {
-                    ui.label("No paired devices yet — pair the other computer in Windows Bluetooth settings first.");
-                }
-                for d in &devices {
-                    let label = format!("{}{}  ({})", if d.is_computer { "💻 " } else { "" }, d.name, d.address);
-                    if ui.selectable_label(current.as_deref() == Some(&d.address.to_string()), label).clicked() {
-                        self.form_address = format!("rfcomm:{}", d.address);
-                    }
-                }
-            });
-            if ui.button("↻").on_hover_text("Refresh the list").clicked() {
-                self.devices = None;
+        let quiet = 3;
+        let cells = width + 2 * quiet;
+        let side = 168.0_f32;
+        let cell = side / cells as f32;
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(rect, 4.0, Color32::WHITE);
+        for (i, dark) in modules.iter().enumerate() {
+            if *dark {
+                let (x, y) = ((i % width + quiet) as f32, (i / width + quiet) as f32);
+                let min = rect.min + Vec2::new(x * cell, y * cell);
+                painter.rect_filled(
+                    egui::Rect::from_min_size(min, Vec2::splat(cell + 0.5)),
+                    0.0,
+                    Color32::BLACK,
+                );
             }
-        });
-        if ui
-            .small_button("Pair a new device…")
-            .on_hover_text("Opens Windows Bluetooth settings")
-            .clicked()
-        {
-            open_uri("ms-settings:bluetooth");
         }
     }
 
     fn settings_tab(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        let info = self.ctx.info();
+        let cfg = self.ctx.settings();
+        let h = cfg.hotkeys.clone();
         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             card(ui, |ui| {
                 section(ui, "Connection");
@@ -763,45 +782,78 @@ impl Panel {
                 ui.add_space(2.0);
                 match self.form_mode {
                     ConnectionMode::Connect => {
-                        let a = self.form_address.trim_start();
-                        if !a.starts_with("rfcomm:") && !a.starts_with("tcp:") {
-                            self.form_address.clear();
+                        let peers: Vec<_> = self.ctx.common.peers(&cfg.device_id).into_iter().filter(|f| f.port != 0).collect();
+                        hint(ui, if peers.is_empty() {
+                            "No computers found on this network yet. Start bluestream on the other one (it appears here within a few seconds), or type its address below."
+                        } else {
+                            "Found on your network — click to choose:"
+                        });
+                        for f in &peers {
+                            let addr = found_address(f);
+                            let selected = self.form_address.trim() == addr;
+                            if ui.selectable_label(selected, format!("💻 {}   {}", f.name, addr)).clicked() {
+                                self.form_address = addr;
+                            }
                         }
-                        self.device_picker(ui);
-                        egui::CollapsingHeader::new(RichText::new("Advanced: type an address").size(12.0)).id_salt("adv").show(ui, |ui| {
-                            ui.add(TextEdit::singleline(&mut self.form_address).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
-                            hint(ui, "rfcomm:AA:BB:CC:DD:EE:FF[@channel]   or   tcp:192.168.1.20[:port]");
+                        ui.horizontal(|ui| {
+                            ui.label("Address");
+                            ui.add(TextEdit::singleline(&mut self.form_address).hint_text("192.168.1.20").desired_width(170.0).font(egui::TextStyle::Monospace));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Pairing code");
+                            ui.add(TextEdit::singleline(&mut self.form_code).hint_text("shown on the other computer").desired_width(150.0).font(egui::TextStyle::Monospace));
                         });
                     }
                     ConnectionMode::Listen => {
+                        let addr = info["link_address"].as_str().unwrap_or("?").to_owned();
                         ui.horizontal(|ui| {
-                            ui.radio_value(&mut self.form_listen, ListenOver::Bluetooth, "over Bluetooth");
-                            ui.radio_value(&mut self.form_listen, ListenOver::Network, "over the local network");
+                            ui.label("This computer's address:");
+                            ui.label(RichText::new(&addr).monospace().strong());
+                            if ui.small_button("Copy").clicked() {
+                                self.copy(&addr, "Address");
+                            }
                         });
-                        self.form_address = match self.form_listen {
-                            ListenOver::Bluetooth => "rfcomm".into(),
-                            ListenOver::Network => "tcp".into(),
-                        };
-                        hint(ui, "The other computer then picks this one from its own device list.");
+                        ui.horizontal(|ui| {
+                            ui.label("Pairing code:");
+                            ui.label(RichText::new(&self.form_code).monospace().strong().size(15.0));
+                            let code = self.form_code.clone();
+                            if ui.small_button("Copy").clicked() {
+                                self.copy(&code, "Pairing code");
+                            }
+                            if ui.small_button("New code").on_hover_text("Generate a new code; the other computer then needs it too").clicked() {
+                                self.form_code = config::new_pairing_code();
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Port");
+                            ui.add(TextEdit::singleline(&mut self.form_port).desired_width(60.0));
+                        });
+                        hint(ui, "On the other computer: choose \"Connect\", pick this computer from the list and type this pairing code.");
                     }
                 }
                 ui.horizontal(|ui| {
                     ui.label("This computer's name");
                     ui.add(TextEdit::singleline(&mut self.form_name).desired_width(150.0));
                 });
-                let current = self.ctx.settings();
+                let port: Option<u16> = self.form_port.trim().parse().ok();
                 let candidate = config::Config {
                     mode: self.form_mode,
-                    address: self.form_address.clone(),
+                    address: self.form_address.trim().to_owned(),
+                    pairing_code: self.form_code.trim().to_owned(),
+                    link_port: port.unwrap_or(0),
                     device_name: self.form_name.clone(),
-                    ..current.clone()
+                    ..cfg.clone()
                 };
-                let changed = candidate.mode != current.mode || candidate.address != current.address || candidate.device_name != current.device_name;
+                let changed = candidate.mode != cfg.mode
+                    || candidate.address != cfg.address
+                    || candidate.pairing_code != cfg.pairing_code
+                    || candidate.link_port != cfg.link_port
+                    || candidate.device_name != cfg.device_name;
                 let valid = config::role_of(&candidate);
                 if let (Err(e), true) = (&valid, changed) {
                     ui.label(RichText::new(e).size(11.0).color(RED));
                 }
-                hint(ui, format!("Now: {} · device id {}", snap.role, snap.device));
+                hint(ui, format!("Now: {} · {}", snap.role, preview(&snap.transport_note, 70)));
                 if ui.add_enabled(valid.is_ok() && changed, egui::Button::new("Apply & restart")).clicked() {
                     match self.ctx.update_settings(|c| *c = candidate.clone()) {
                         Ok(()) => self.ctx.restart(),
@@ -811,15 +863,47 @@ impl Panel {
             });
             ui.add_space(4.0);
             card(ui, |ui| {
+                if self.scroll_to.as_deref() == Some("prompter") {
+                    ui.scroll_to_cursor(Some(Align::TOP));
+                    self.scroll_to = None;
+                }
+                section(ui, "Teleprompter (phone)");
+                let mut on = cfg.prompter_enabled;
+                if ui.checkbox(&mut on, format!("Share a teleprompter on my network   ({})", key_hint(&h.prompter))).changed() {
+                    if let Err(e) = self.ctx.set_prompter(on) {
+                        self.toast(format!("Teleprompter: {e}"));
+                    }
+                }
+                if let Some(err) = info["prompter_error"].as_str() {
+                    ui.label(RichText::new(err).size(11.0).color(RED));
+                }
+                if let Some(url) = info["prompter_url"].as_str().map(str::to_owned) {
+                    hint(ui, "Scan with your phone camera (same Wi-Fi). Replies appear word by word as they're written.");
+                    ui.vertical_centered(|ui| self.draw_qr(ui, &url));
+                    ui.add(egui::Label::new(RichText::new(&url).monospace().size(10.5)).wrap());
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Copy link").clicked() {
+                            self.copy(&url, "Link");
+                        }
+                        if ui.small_button("Open here").clicked() {
+                            open_uri(&url);
+                        }
+                        let viewers = info["prompter_viewers"].as_u64().unwrap_or(0);
+                        hint(ui, format!("{viewers} screen{} watching", if viewers == 1 { "" } else { "s" }));
+                    });
+                }
+            });
+            ui.add_space(4.0);
+            card(ui, |ui| {
                 section(ui, "Sending & receiving");
-                let mut cfg = self.ctx.settings();
-                let before = cfg.clone();
-                ui.checkbox(&mut cfg.select_mode, "Select mode — send text as soon as I select it");
-                ui.checkbox(&mut cfg.auto_copy_incoming, "Copy incoming text to my clipboard automatically");
-                ui.checkbox(&mut cfg.notify_incoming, "Notify me when text arrives");
-                ui.checkbox(&mut cfg.notify_sent, "Notify me when text is sent (select mode / Ctrl+Alt+C)");
-                if cfg != before {
-                    if let Err(e) = self.ctx.update_settings(|c| *c = cfg.clone()) {
+                let mut c = cfg.clone();
+                ui.checkbox(&mut c.select_mode, format!("Select mode — send what I select   ({})", key_hint(&h.select_mode)));
+                ui.checkbox(&mut c.auto_copy_incoming, format!("Copy incoming text to my clipboard   ({})", key_hint(&h.auto_copy)));
+                ui.checkbox(&mut c.notify_incoming, format!("Notify me when text arrives   ({})", key_hint(&h.notify_incoming)));
+                ui.checkbox(&mut c.notify_sent, format!("Notify me when text is sent   ({})", key_hint(&h.notify_sent)));
+                hint(ui, format!("Send the selected text: {} · open/hide this panel: {}", key_hint(&h.send_selection), key_hint(&h.panel)));
+                if c != cfg {
+                    if let Err(e) = self.ctx.update_settings(|x| *x = c.clone()) {
                         self.toast(format!("Could not save: {e}"));
                     }
                 }
@@ -836,7 +920,7 @@ impl Panel {
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                if ui.button("Reconnect").clicked() {
+                if ui.button("Reconnect").on_hover_text(key_hint(&h.reconnect)).clicked() {
                     self.ctx.service.drop_link();
                     self.toast("Reconnecting…");
                 }
@@ -886,6 +970,34 @@ impl eframe::App for Panel {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let snap = self.ctx.service.snapshot();
+
+        // Requests from the local API: switch tab / save a screenshot.
+        if let Some(tab) = self
+            .ctx
+            .requested_tab
+            .lock()
+            .ok()
+            .and_then(|mut t| t.take())
+        {
+            let (name, section) = tab
+                .split_once(':')
+                .map_or((tab.as_str(), None), |(t, s)| (t, Some(s)));
+            if let Some(t) = tab_named(name) {
+                self.tab = t;
+                self.scroll_to = section.map(str::to_owned);
+            }
+        }
+        if let Some(req) = self.ctx.shot.lock().ok().and_then(|mut s| s.take()) {
+            let crate::app::ShotRequest { path, done } = req;
+            ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::ScreenshotCallback::new(
+                move |img| {
+                    let rgba: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
+                    let bytes = png::encode_rgba(img.size[0] as u32, img.size[1] as u32, &rgba);
+                    let _ = done.send(std::fs::write(&path, bytes).map_err(|e| e.to_string()));
+                },
+            )));
+            ctx.request_repaint();
+        }
 
         // Win+V-like behaviour: hide on Esc or when focus moves elsewhere.
         let focused = ctx.input(|i| i.viewport().focused).unwrap_or(false);
@@ -937,12 +1049,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mac_from_address() {
-        assert_eq!(
-            address_mac("rfcomm:00:11:22:aa:bb:cc@22").as_deref(),
-            Some("00:11:22:AA:BB:CC")
-        );
-        assert_eq!(address_mac("tcp:1.2.3.4"), None);
-        assert_eq!(address_mac("rfcomm"), None);
+    fn tabs_and_hints() {
+        assert_eq!(tab_named("Settings"), Some(Tab::Settings));
+        assert_eq!(tab_named("nope"), None);
+        assert_eq!(key_hint(""), "no shortcut");
+        let (m, w) = qr_modules("http://192.168.1.5:47802/?k=abc").unwrap();
+        assert_eq!(m.len(), w * w);
     }
 }

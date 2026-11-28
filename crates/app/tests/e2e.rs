@@ -1,4 +1,4 @@
-//! End-to-end: two services over localhost TCP; B is driven through the HTTP
+//! End-to-end: two services over a localhost WebSocket link; B is driven through the HTTP
 //! API and the MCP tool layer exactly as an agent would.
 #![allow(clippy::unwrap_used)]
 
@@ -10,6 +10,8 @@ use bluestream_core::ids::{Content, DeviceId};
 use bluestream_core::message::Metadata;
 use bluestream_transport::{Endpoint, ListenSpec};
 use serde_json::json;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 fn start(device: &str, role: Role) -> Service {
@@ -37,23 +39,55 @@ fn eventually<T>(what: &str, f: impl Fn() -> Option<T>) -> T {
 fn agent_on_b_talks_to_a_over_api_and_mcp() {
     let base = 48_000 + (std::process::id() % 400) as u16;
     let (link_port, api_port) = (base, base + 500);
+    let code = "TEST-CODE".to_owned();
     let a = start(
         "laptop-a",
-        Role::Listen(ListenSpec::Tcp(format!("127.0.0.1:{link_port}"))),
+        Role::Listen {
+            spec: ListenSpec {
+                bind: "127.0.0.1".into(),
+                port: link_port,
+            },
+            code: code.clone(),
+        },
     );
     std::thread::sleep(Duration::from_millis(200));
+    // A dialer with the wrong pairing code never gets a link.
+    let intruder = start(
+        "intruder",
+        Role::Dial {
+            endpoint: Endpoint {
+                host: "127.0.0.1".into(),
+                port: link_port,
+            },
+            code: "WRONG-CODE".into(),
+        },
+    );
     let b = start(
         "laptop-b",
-        Role::Dial(Endpoint::Tcp(format!("127.0.0.1:{link_port}"))),
+        Role::Dial {
+            endpoint: Endpoint {
+                host: "127.0.0.1".into(),
+                port: link_port,
+            },
+            code,
+        },
     );
     let token = "test-token".to_owned();
-    bluestream::api::serve(api_port, token.clone(), b.clone(), None).unwrap();
+    bluestream::api::serve(api_port, token.clone(), b.clone(), Default::default()).unwrap();
     let api = ApiClient {
         port: api_port,
         token,
     };
 
     eventually("link up", || b.snapshot().is_up().then_some(()));
+    eventually("intruder rejected", || {
+        intruder
+            .snapshot()
+            .transport_note
+            .contains("pairing code")
+            .then_some(())
+    });
+    assert!(!intruder.snapshot().is_up());
 
     // Unauthorised requests are refused.
     let bad = ApiClient {
@@ -122,4 +156,127 @@ fn agent_on_b_talks_to_a_over_api_and_mcp() {
     let status = mcp::call_tool(&api, "bluestream_status", &json!({})).unwrap();
     assert_eq!(status["link"], "up");
     assert_eq!(status["peer"]["id"], "laptop-a");
+}
+
+/// Read Server-Sent Events from the teleprompter until `done` says stop.
+fn sse_until(
+    port: u16,
+    key: &str,
+    done: impl Fn(&[serde_json::Value]) -> bool,
+) -> Vec<serde_json::Value> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    write!(stream, "GET /events?k={key} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    let mut events = vec![];
+    for line in BufReader::new(stream).lines() {
+        let line = line.unwrap();
+        if let Some(data) = line.strip_prefix("data: ") {
+            events.push(serde_json::from_str(data).unwrap());
+            if done(&events) {
+                break;
+            }
+        }
+    }
+    events
+}
+
+#[test]
+fn streamed_reply_reaches_the_teleprompter_live() {
+    let base = 45_000 + (std::process::id() % 400) as u16;
+    let (link_port, prompter_port) = (base, base + 500);
+    let code = "ABCD-EFGH".to_owned();
+    let a = start(
+        "asker",
+        Role::Listen {
+            spec: ListenSpec {
+                bind: "127.0.0.1".into(),
+                port: link_port,
+            },
+            code: code.clone(),
+        },
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    let b = start(
+        "answerer",
+        Role::Dial {
+            endpoint: Endpoint {
+                host: "127.0.0.1".into(),
+                port: link_port,
+            },
+            code,
+        },
+    );
+    eventually("link up", || {
+        (a.snapshot().is_up() && b.snapshot().is_up()).then_some(())
+    });
+
+    // A's teleprompter.
+    let hub = bluestream::prompter::Hub::default();
+    hub.enabled
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    hub.attach(&a);
+    bluestream::prompter::serve(prompter_port, "viewer-key".into(), hub.clone()).unwrap();
+
+    // Wrong key is refused.
+    let mut s = TcpStream::connect(("127.0.0.1", prompter_port)).unwrap();
+    write!(s, "GET /events?k=nope HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    let mut first = String::new();
+    BufReader::new(s).read_line(&mut first).unwrap();
+    assert!(first.contains("403"), "{first}");
+
+    // A asks, B streams the answer in three pieces, then finishes.
+    let q = a
+        .submit(Draft {
+            kind: DraftKind::Request {
+                conversation_id: None,
+            },
+            content: Content::parse("question").unwrap(),
+            metadata: Metadata::new(),
+        })
+        .unwrap();
+    eventually("B has the question", || {
+        inbound(&b.snapshot())
+            .find(|r| r.message.id == q.message.id)
+            .map(|_| ())
+    });
+    let viewer = std::thread::spawn(move || {
+        sse_until(prompter_port, "viewer-key", |evs| {
+            evs.iter().any(|e| {
+                e["type"] == "item" && e["item"]["live"] == false && e["item"]["kind"] == "response"
+            })
+        })
+    });
+    eventually("viewer connected", || (hub.viewers() > 0).then_some(()));
+    let sid = b.stream_open(Some(q.message.id.clone())).unwrap();
+    for piece in ["Once ", "upon ", "a time."] {
+        b.stream_append(sid.clone(), piece.into()).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let fin = b.stream_finish(sid.clone(), None, Metadata::new()).unwrap();
+    assert_eq!(fin.message.content.as_str(), "Once upon a time.");
+
+    let events = viewer.join().unwrap();
+    assert_eq!(events[0]["type"], "snapshot");
+    let live: String = events
+        .iter()
+        .filter_map(|e| match e["type"].as_str() {
+            Some("item") if e["item"]["live"] == true => {
+                e["item"]["text"].as_str().map(str::to_owned)
+            }
+            Some("delta") => e["text"].as_str().map(str::to_owned),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(live, "Once upon a time.", "pieces arrived live, in order");
+    let last = events.last().unwrap();
+    assert_eq!(last["item"]["id"], sid.as_str());
+    assert_eq!(last["item"]["text"], "Once upon a time.");
+    // And A stored exactly one reply message.
+    eventually("A stored the reply", || {
+        inbound(&a.snapshot())
+            .find(|r| r.message.id == sid)
+            .map(|_| ())
+    });
 }
