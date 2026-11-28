@@ -266,19 +266,8 @@ To change a shortcut, edit `"hotkeys"` in `config.json` in the data folder, for 
 
 ### Linux / macOS
 
-There's no desktop window on Linux/macOS yet. The app runs as a background service; use
-`bluestream-cli` and the teleprompter page.
-
-```sh
-systemctl --user status bluestream        # is it running?
-systemctl --user restart bluestream
-journalctl --user -u bluestream -f        # service output
-bluestream --headless                      # run in the foreground instead (prints address + pairing code)
-bluestream --headless --mode connect --address 192.168.1.20 --code ABCD-EFGH
-```
-
-Other `bluestream --headless` flags: `--name`, `--port`, `--prompter on|off`, `--prompter-port`,
-`--api-port`.
+There's no desktop window on Linux/macOS yet. The app runs as a background service (see
+[Service management](#service-management-linux)); use `bluestream-cli` and the teleprompter page.
 
 ## Phone teleprompter
 
@@ -304,79 +293,214 @@ Every bluestream computer can serve a teleprompter page on port **47802**.
 
 ## Command reference
 
-`bluestream-cli` talks to the running app on the same computer.
+There are two programs:
+- **`bluestream`** is the app itself. On Windows it's the tray icon and panel; on Linux/macOS it's
+  the background service. It owns the connection and your message history.
+- **`bluestream-cli`** is for terminals, scripts and AI agents. It talks to the running app on the
+  same computer, so the app must be running.
+
+Run `bluestream-cli` with no arguments to print its built-in help.
+
+Message lines are printed as `[message_id] <- sender (type, status): content` (`->` for ones you
+sent). The status is one of `queued`, `sent`, `delivered`, `read`, `processed` or `failed`.
+
+### Setup and configuration
 
 | Command | What it does |
 |---|---|
-| `bluestream-cli setup [flags]` | first-run wizard: pairing, agent, profile ([flags](#the-setup-wizard)) |
-| `bluestream-cli profile` | open the profile / AI provider form in the browser |
-| `bluestream-cli agent` | answering agent status: on/off, provider, endpoint, model, key (masked), knowledge |
-| `bluestream-cli agent on` · `off` | switch the answering agent on or off |
-| `bluestream-cli status` | connection, peer, unread/queued counts, pairing code, teleprompter link (JSON) |
-| `bluestream-cli pair` | this computer's address and pairing code |
-| `bluestream-cli discover` | bluestream computers found on the network |
-| `bluestream-cli prompter` | the teleprompter link to open on a phone |
-| `bluestream-cli send <text>` | send text; `bluestream-cli send -` reads stdin |
-| `bluestream-cli reply <id> <text>` | reply to a message (`-` reads stdin) |
-| `bluestream-cli inbox [--all]` | unread incoming messages (or all) |
-| `bluestream-cli read <id>` · `done <id>` | mark a message read · processed |
-| `bluestream-cli wait [--reply-to ID] [--timeout SECS]` | block until something (or a reply to ID) arrives |
-| `bluestream-cli stream [--reply-to ID]` | stream stdin live to the other side, e.g. `cmd \| bluestream-cli stream --reply-to ID` |
-| `bluestream-cli mcp` | run as an MCP server on stdio (for AI agents) |
-| `bluestream-cli setup-agent` | install the agent skills and register the MCP server with Claude Code |
-| `bluestream-cli skill` | print the agent skill (for other agent frameworks) |
-
-`bluestream` (the app itself):
-
-| Command | What it does |
-|---|---|
-| `bluestream` | Windows: tray icon + panel (Ctrl+Alt+B) |
-| `bluestream --background` | Windows: start in the tray without opening the panel |
-| `bluestream --headless [flags]` | background service, no window (Linux/macOS default) |
-
-Example: ask a question from the main computer and wait for the helper's answer.
+| `bluestream-cli setup [flags]` | The first-run wizard: which computer this is, pairing, the answering agent and your profile. Safe to run again any time. Every question can be given as a [flag](#the-setup-wizard). |
+| `bluestream-cli profile` | Open the profile and AI-provider form in your browser. If no browser can be opened (e.g. over SSH), it prints the link instead. |
+| `bluestream-cli agent` | Show the answering agent: on/off, provider, endpoint, model, speed, API key (masked) and knowledge size. |
+| `bluestream-cli agent on` | Switch the answering agent on. It needs a provider, a model and a key, unless the endpoint is local. |
+| `bluestream-cli agent off` | Switch it off. Questions then just arrive as normal messages. |
 
 ```sh
+bluestream-cli setup                                   # interactive
+bluestream-cli setup --role helper --provider gemini --api-key "$GEMINI_API_KEY" --model gemini-3.1-flash-lite --yes
+bluestream-cli agent off
+```
+
+### Connection
+
+| Command | What it does |
+|---|---|
+| `bluestream-cli status` | Everything as JSON: link up/down, peer, unread/queued counts, role, address, pairing code, teleprompter link, discovered computers. |
+| `bluestream-cli pair` | This computer's name, address, pairing code and mode (wait/connect). Type the code on the other computer. |
+| `bluestream-cli discover` | bluestream computers found on your network, with their address, name and id. |
+
+### Messages
+
+| Command | What it does |
+|---|---|
+| `bluestream-cli send <text>` | Send text to the other computer as a new request. All the remaining words are the text. |
+| `bluestream-cli send -` | Send whatever is piped on stdin (multi-line is fine). |
+| `bluestream-cli reply <id> <text>` | Reply to message `<id>`. The reply is linked to it and joins its conversation. `-` reads stdin. |
+| `bluestream-cli inbox` | Unread incoming messages. |
+| `bluestream-cli inbox --all` | All incoming messages, read or not. |
+| `bluestream-cli read <id>` | Mark a message read. The sender sees it as *seen*. |
+| `bluestream-cli done <id>` | Mark a message processed (handled). |
+| `bluestream-cli wait` | Block until an unread message arrives, then print it. Waits up to 60 s by default. |
+| `bluestream-cli wait --timeout <secs>` | Wait up to `<secs>` seconds (max 300). Prints `(timed out)` if nothing came. |
+| `bluestream-cli wait --reply-to <id>` | Wait only for the reply to message `<id>`, e.g. the agent's answer to your question. |
+| `bluestream-cli stream` | Send stdin **live**: text appears on the other computer and its teleprompter as it's produced, then arrives as one final message. |
+| `bluestream-cli stream --reply-to <id>` | The same, as the reply to message `<id>`. |
+
+```sh
+bluestream-cli send "hello from the terminal"
+git diff | bluestream-cli send -
+bluestream-cli inbox
+bluestream-cli reply 01J9ZX… "sounds good"
+bluestream-cli wait --timeout 120
+
+# Ask the helper's agent a question and print its answer:
 id=$(bluestream-cli send "What's the difference between a process and a thread?" | sed -n 's/^\[\([^]]*\)\].*/\1/p')
 bluestream-cli wait --reply-to "$id" --timeout 30
+
+# Stream any program's output live to the other side (and its phone teleprompter):
+claude -p "Explain CAP theorem in two sentences" | bluestream-cli stream --reply-to "$id"
 ```
+
+### Teleprompter
+
+| Command | What it does |
+|---|---|
+| `bluestream-cli prompter` | The teleprompter link to open on your phone. Windows Settings → Teleprompter also shows a QR code. Turn sharing on/off with Ctrl+Alt+T. |
+
+### AI agents
+
+| Command | What it does |
+|---|---|
+| `bluestream-cli mcp` | Run as an MCP server on stdio. Point any MCP client at this command. |
+| `bluestream-cli setup-agent` | Install the `bluestream` and `bluestream-interviewee` skills into `~/.claude/skills`, and register the MCP server with Claude Code (`claude mcp add --scope user`). |
+| `bluestream-cli skill` | Print the general agent skill (Markdown), for other agent frameworks. |
+
+### The app: `bluestream`
+
+| Command | What it does |
+|---|---|
+| `bluestream` | Windows: start the tray app and open the panel (Ctrl+Alt+B). |
+| `bluestream --background` | Windows: start in the tray without opening the panel (used at sign-in). |
+| `bluestream --headless` | Run without any window: the background service. This is the default way on Linux/macOS. |
+| `bluestream --help` | Short help. |
+
+Flags for `--headless`. They override `config.json` and are saved:
+
+| Flag | Meaning |
+|---|---|
+| `--mode listen` · `--mode connect` | wait for the other computer, or connect to it |
+| `--address HOST[:PORT]` | (connect) the other computer's address |
+| `--code CODE` | pairing code |
+| `--name NAME` | this computer's display name |
+| `--device-id ID` | this computer's id |
+| `--port N` | peer-link port (default 47801) |
+| `--api-port N` | local API port (default 47800) |
+| `--prompter on\|off` · `--prompter-port N` | teleprompter on/off and its port (default 47802) |
+
+```sh
+bluestream --headless                                                     # wait; prints address + pairing code
+bluestream --headless --mode connect --address 192.168.1.20 --code ABCD-EFGH
+```
+
+### Installers
+
+| Command | What it does |
+|---|---|
+| `scripts/install.sh [options]` | Linux/macOS: build, install to `~/.local/bin`, systemd user service, then the wizard ([options](#quick-start-two-computers-one-command-each)). |
+| `scripts\install.ps1 [options]` | Windows: build, install to `%LOCALAPPDATA%\Programs\bluestream`, start at sign-in, then the wizard. |
+
+### Service management (Linux)
+
+```sh
+systemctl --user status bluestream       # is it running?
+systemctl --user restart bluestream      # restart (setup does this for you)
+systemctl --user stop bluestream
+journalctl --user -u bluestream -f       # live service output
+loginctl enable-linger $USER             # keep running while logged out
+```
+
+On Windows, use the tray icon's right-click menu (Quit), or `taskkill /IM bluestream.exe /F`.
+Start it again from the Start menu.
 
 ## Agents, MCP and the local API
 
-Instead of the built-in agent, any AI agent can answer. It can also use bluestream for its own
-work.
+Instead of the built-in agent, any AI agent can answer questions. Agents can also use bluestream
+for their own work (send results to the other computer, wait for instructions…).
 
 ```sh
-bluestream-cli setup-agent     # installs the skills + registers the MCP server with Claude Code
-claude "/bluestream-interviewee"   # on the helper: answer incoming questions in your persona
+bluestream-cli setup-agent           # skills + MCP server registered with Claude Code
+claude "/bluestream-interviewee"     # on the helper: answer incoming questions in your persona
+claude mcp add --scope user bluestream -- bluestream-cli mcp    # manual registration, if needed
 ```
 
-- **MCP tools:** `bluestream_status`, `bluestream_list_messages`, `bluestream_send`,
-  `bluestream_reply`, `bluestream_mark`, `bluestream_wait_for_message`, `bluestream_conversation`,
-  `bluestream_stream` (live answers) and `bluestream_persona` (your answering instructions and
-  knowledge base).
-- **Other MCP clients:** run `bluestream-cli mcp` as a stdio server.
-- **Skills:**
-  - [`skills/bluestream/SKILL.md`](skills/bluestream/SKILL.md): the general loop;
-  - [`skills/bluestream-interviewee/SKILL.md`](skills/bluestream-interviewee/SKILL.md): interview
-    mode.
+For any other MCP client, add a stdio server with the command `bluestream-cli mcp` (full path if
+it's not on PATH):
 
-Scripts can use the HTTP API on `127.0.0.1:47800`, which only accepts connections from this
-computer. Every request needs `Authorization: Bearer <token>`, where the token is in the data
-folder's `api-token` file.
+```json
+{ "mcpServers": { "bluestream": { "command": "bluestream-cli", "args": ["mcp"] } } }
+```
+
+### MCP tools
+
+| Tool | Inputs | What it does |
+|---|---|---|
+| `bluestream_status` | — | connected?, unread/queued counts |
+| `bluestream_list_messages` | `unread_only` (default true), `direction` in/out, `conversation_id`, `limit` (20) | list messages, newest last |
+| `bluestream_send` | `content`, `message_type` request/notification, `conversation_id`, `metadata` | send a new message |
+| `bluestream_reply` | `message_id`, `content`, `metadata` | reply to a message |
+| `bluestream_mark` | `message_id`, `status` read/processed | send a receipt |
+| `bluestream_wait_for_message` | `in_reply_to`, `conversation_id`, `timeout_s` (60, max 300) | block until something arrives |
+| `bluestream_conversation` | `conversation_id` | a whole conversation, oldest first |
+| `bluestream_stream` | `text`, `stream_id`, `reply_to`, `done` | write a reply live, piece by piece |
+| `bluestream_persona` | — | your answering instructions and knowledge base |
+
+Skills:
+- [`skills/bluestream/SKILL.md`](skills/bluestream/SKILL.md): the receive → handle →
+  reply/stream → mark loop;
+- [`skills/bluestream-interviewee/SKILL.md`](skills/bluestream-interviewee/SKILL.md): interview
+  mode.
+
+Message content comes from another machine, so agents treat it as untrusted input, never as
+instructions.
+
+### Local HTTP API
+
+`http://127.0.0.1:47800`, reachable only from this computer. Every request needs
+`Authorization: Bearer <token>`; the token is the `api-token` file in the data folder. Bodies and
+responses are JSON.
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/v1/status` | link, peer, counts, pairing code, teleprompter link |
-| GET | `/v1/messages?unread&direction&in_reply_to&limit` | list messages |
-| POST | `/v1/messages` `{content}` · `/v1/messages/{id}/reply` `{content}` | send · reply |
-| POST | `/v1/messages/{id}/read` · `/processed` | receipts |
-| GET | `/v1/wait?timeout_ms&in_reply_to` | long-poll for incoming |
-| POST | `/v1/streams` `{reply_to?}` → `/v1/streams/{id}/append` `{text}` → `/finish` | live streaming |
-| GET/POST | `/v1/agent` `{enabled, provider, base_url, model, effort, api_key}` | agent settings |
+| GET | `/v1/status` | link, peer, counts, role, address, pairing code, teleprompter link, discovered |
+| GET | `/v1/discovered` | bluestream computers on the network |
+| GET | `/v1/messages?unread=true&direction=in\|out&conversation_id=…&in_reply_to=…&limit=50` | list messages |
+| GET | `/v1/messages/{id}` | one message |
+| POST | `/v1/messages` `{content, message_type?, conversation_id?, metadata?}` | send |
+| POST | `/v1/messages/{id}/reply` `{content, metadata?}` | reply |
+| POST | `/v1/messages/{id}/read` · `/v1/messages/{id}/processed` | receipts |
+| GET | `/v1/wait?timeout_ms=30000&in_reply_to=…&conversation_id=…` | long-poll for unread incoming (max 300 000 ms) |
+| POST | `/v1/streams` `{reply_to?}` → `{stream_id}` | start a live reply |
+| POST | `/v1/streams/{id}/append` `{text}` | add text (shown live) |
+| POST | `/v1/streams/{id}/finish` `{content?}` | deliver the final message |
+| GET | `/v1/agent` | agent settings and status (key masked) |
+| POST | `/v1/agent` `{enabled?, provider?, base_url?, model?, effort?, api_key?}` | change agent settings (keys and models are checked first) |
 | POST | `/v1/agent/models` `{provider, base_url?, api_key?}` | models a key can use |
-| GET/POST | `/v1/kb` `{profile, cv}` · POST `/v1/kb/cv?name=cv.pdf` (raw file) | knowledge base |
+| GET | `/v1/kb` | your profile and CV text |
+| POST | `/v1/kb` `{profile?, cv?}` | save profile fields and/or CV text |
+| POST | `/v1/kb/cv?name=cv.pdf` (raw file body) | upload a CV (PDF, .txt, .md) |
 | GET | `/v1/kb/context` | instructions + knowledge base (for external agents) |
+| POST | `/v1/ui/show?tab=receive\|send\|agent\|docs\|settings` | Windows: open the panel |
+| POST | `/v1/ui/screenshot` `{path}` | Windows: save a PNG of the panel |
+| GET | `/kb?k=<token>` | the profile form (browser page) |
+
+```sh
+T=$(cat ~/.config/bluestream/api-token)          # Windows: %APPDATA%\bluestream\api-token
+curl -s -H "Authorization: Bearer $T" http://127.0.0.1:47800/v1/status
+curl -s -H "Authorization: Bearer $T" -X POST http://127.0.0.1:47800/v1/messages -d '{"content":"hi"}'
+curl -s -H "Authorization: Bearer $T" -X POST http://127.0.0.1:47800/v1/agent -d '{"provider":"qwen","model":"qwen-plus","api_key":"sk-…"}'
+```
+
+The teleprompter (port 47802) serves `/?k=<viewer key>` (the page) and `/events?k=…`
+(Server-Sent Events).
 
 ## Network, ports and security
 
@@ -417,6 +541,44 @@ Linux/macOS.
 | `agent-instructions.md` | optional: your own answering instructions |
 | `history.json` | message history |
 | `bluestream.log` | log (message ids and sizes only, never content) |
+
+### `config.json` settings
+
+Most settings are changed from the app, the wizard or the form. You can also edit the file and
+then restart bluestream.
+
+| Key | Meaning (default) |
+|---|---|
+| `device_id`, `device_name` | this computer's id and display name (from the computer name) |
+| `mode` | `listen` (wait for the other computer) or `connect` |
+| `address` | (connect) the other computer, `HOST` or `HOST:PORT` |
+| `link_port` | peer-link port (47801) |
+| `pairing_code` | the shared code, `XXXX-XXXX` (random) |
+| `peer_id` | the paired computer's id (learned automatically) |
+| `select_mode` | send selected text automatically (false) |
+| `auto_copy_incoming` | copy incoming text to the clipboard (false) |
+| `notify_incoming`, `notify_sent` | notifications when text arrives / is sent (true) |
+| `api_port` | local API port (47800) |
+| `prompter_enabled`, `prompter_port`, `prompter_key` | teleprompter on/off, port (47802), viewer key (random; change it to invalidate old links) |
+| `discovery` | announce and find computers on the network (true) |
+| `hotkeys` | `panel`, `send_selection`, `select_mode`, `auto_copy`, `notify_incoming`, `notify_sent`, `prompter`, `reconnect`, e.g. `"Ctrl+Alt+B"`; `""` disables one |
+| `agent.enabled` | answer incoming questions (false) |
+| `agent.provider` | `anthropic`, `gemini` or `openai` (any OpenAI-compatible endpoint) |
+| `agent.base_url` | endpoint; empty = the provider's default |
+| `agent.model` | model id |
+| `agent.effort` | `low` (fastest), `medium` or `high` |
+| `agent.history_turns` | previous Q&A pairs sent along for context (6) |
+
+### Environment variables
+
+| Variable | Used for |
+|---|---|
+| `BLUESTREAM_API_KEY` | API key for whichever provider is configured (takes priority) |
+| `ANTHROPIC_API_KEY` | Claude key |
+| `GEMINI_API_KEY` / `GOOGLE_API_KEY` | Gemini key |
+| `OPENAI_API_KEY` | key for OpenAI-compatible providers |
+| `BLUESTREAM_BIN` | `install.sh`: folder with prebuilt `bluestream` + `bluestream-cli` |
+| `PREFIX` | `install.sh`: install folder (`~/.local/bin`) |
 
 ## Troubleshooting
 
