@@ -19,7 +19,7 @@ Design and rationale: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 [Using it](#using-it-day-to-day) · [Teleprompter](#phone-teleprompter) ·
 [Command reference](#command-reference) · [Agents / MCP](#agents-mcp-and-the-local-api) ·
 [Network](#network-ports-and-security) · [Files](#where-things-are-stored) ·
-[Troubleshooting](#troubleshooting) · [Uninstall](#uninstall) · [Build](#build-and-test)
+[Troubleshooting](#troubleshooting) · [Update](#updating) · [Uninstall](#uninstall) · [Build](#build-and-test)
 
 ---
 
@@ -526,6 +526,8 @@ bluestream --headless --mode connect --address 192.168.1.20 --code ABCD-EFGH
 |---|---|
 | `scripts/install.sh [options]` | Linux/macOS: build, install to `~/.local/bin`, systemd user service, then the wizard ([options](#quick-start-two-computers-one-command-each)). |
 | `scripts\install.ps1 [options]` | Windows: build, install to `%LOCALAPPDATA%\Programs\bluestream`, start at sign-in, then the wizard. |
+| `scripts/update.sh [--check] [--no-restart]` | Linux/macOS: pull the latest version, rebuild only what changed, replace and restart ([details](#updating)). |
+| `scripts\update.ps1 [-Check] [-NoRestart]` | Windows: the same. |
 
 ### Service management (Linux)
 
@@ -726,6 +728,32 @@ then restart bluestream.
 | Nothing on the phone | Teleprompter on (`Ctrl+Alt+T`)? Phone on the same Wi-Fi? Reload the page; the dot turns green when live. |
 | `install.sh`: permission denied | Run `bash scripts/install.sh`. |
 | Linux build fails: no C compiler | `sudo dnf install gcc` (Fedora), `sudo apt install build-essential` (Ubuntu), then rerun. |
+
+## Updating
+
+When new changes are pushed to GitHub, update each computer from the clone you installed from:
+
+```sh
+scripts/update.sh                                                # Linux / macOS
+powershell -ExecutionPolicy Bypass -File scripts\update.ps1      # Windows
+```
+
+What it does:
+
+1. **Pulls** the new commits (fast-forward only) and lists them. Files deleted upstream are deleted from your clone. If you edited files in the clone, it stops and tells you instead of overwriting them.
+2. **Rebuilds incrementally.** It keeps the clone's `target/` folder, so Cargo recompiles only the crates whose code or dependencies changed (a typical update takes seconds, not minutes). Only the very first build in a clone compiles everything.
+3. **Removes what is no longer needed:** build files of dependency versions that `Cargo.lock` no longer lists (for example after a library is upgraded or dropped).
+4. **Replaces the installed app only if the new build is different**, then restarts it: the systemd service on Linux, the tray app on Windows (only if it was running). If only docs changed, nothing is replaced or restarted.
+5. **Refreshes the Claude Code skills** in `~/.claude/skills/`, but only if you installed them.
+
+Your settings, API keys, profile, CV and history are never touched, and new settings get their defaults automatically.
+
+| Option (Linux / Windows) | Meaning |
+|---|---|
+| `--check` / `-Check` | only show whether updates are available |
+| `--no-restart` / `-NoRestart` | install, but keep the running app until it next starts |
+
+Update both computers so they run the same version.
 
 ## Uninstall
 
