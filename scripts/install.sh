@@ -47,7 +47,7 @@ done
 # ---- prerequisites ---------------------------------------------------------------
 find_bin() {
   for d in "${BLUESTREAM_BIN:-}" "$HERE"; do
-    [ -n "$d" ] && [ -x "$d/bluestream" ] && [ -x "$d/bluestream-cli" ] && { echo "$d"; return 0; }
+    [ -n "$d" ] && [ -f "$d/bluestream" ] && [ -f "$d/bluestream-cli" ] && { echo "$d"; return 0; }
   done
   return 1
 }
