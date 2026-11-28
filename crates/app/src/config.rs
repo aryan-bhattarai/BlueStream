@@ -80,6 +80,8 @@ pub struct Config {
     /// Announce this computer on the local network and list others.
     pub discovery: bool,
     pub hotkeys: Hotkeys,
+    /// The built-in answering agent (helper computer).
+    pub agent: crate::agent::AgentSettings,
 }
 
 pub fn hostname() -> String {
@@ -182,6 +184,7 @@ impl Default for Config {
             prompter_key: new_viewer_key(),
             discovery: true,
             hotkeys: Hotkeys::default(),
+            agent: crate::agent::AgentSettings::default(),
         }
     }
 }

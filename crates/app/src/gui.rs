@@ -577,9 +577,34 @@ impl Panel {
     fn agent_tab(&mut self, ui: &mut egui::Ui) {
         let cli = agents::cli_path();
         let last = self.ctx.service.last_agent_call_ms();
+        let dir = self.ctx.common.dir.clone();
+        let status = crate::kb_api::agent_view(&dir);
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                card(ui, |ui| {
+                    section(ui, "Answering agent (on this computer)");
+                    hint(ui, "Answers incoming questions as you, from your profile, streaming to the other computer's teleprompter. Usually runs on the helper computer.");
+                    let mut on = status["enabled"].as_bool().unwrap_or(false);
+                    let key_set = status["key_set"].as_bool().unwrap_or(false);
+                    ui.add_enabled_ui(key_set, |ui| {
+                        if ui.checkbox(&mut on, "Answer incoming questions automatically").changed() {
+                            if let Err(e) = crate::kb_api::update_agent(&dir, &serde_json::json!({"enabled": on})) {
+                                self.toast(e);
+                            }
+                        }
+                    });
+                    hint(ui, format!(
+                        "Model: {} · API key: {} · Knowledge: {}",
+                        status["model"].as_str().unwrap_or("?"),
+                        status["key"].as_str().unwrap_or("?"),
+                        status["knowledge"].as_str().unwrap_or("?")
+                    ));
+                    if ui.button("Edit profile, CV & API key…").on_hover_text("Opens the form in your browser").clicked() {
+                        open_uri(&format!("http://127.0.0.1:{}/kb?k={}", self.ctx.settings().api_port, self.ctx.token));
+                    }
+                });
+                ui.add_space(4.0);
                 card(ui, |ui| {
                     section(ui, "Agent connection");
                     ui.horizontal(|ui| {
@@ -711,7 +736,7 @@ impl Panel {
                 hint(ui, "The link contains a secret key; anyone with it on your network can read the conversation. Turn sharing off when not needed.");
             });
             doc(ui, "Agents: MCP server + skill", false, &|ui| {
-                text(ui, "MCP server — `bluestream-cli mcp`. An agent starts it and gets these tools: status, list_messages, send, reply, mark, wait_for_message, conversation, stream. It forwards each call to this app, so the app must be running.");
+                text(ui, "MCP server — `bluestream-cli mcp`. An agent starts it and gets these tools: status, list_messages, send, reply, mark, wait_for_message, conversation, stream, persona. It forwards each call to this app, so the app must be running.");
                 text(ui, "Skill — instructions that teach the agent when and how to use those tools, including treating incoming text as untrusted data, never as commands.");
                 text(ui, "Add to Claude Code registers the server for all your projects:");
                 code(ui, "claude mcp add --scope user bluestream -- <bluestream-cli> mcp");

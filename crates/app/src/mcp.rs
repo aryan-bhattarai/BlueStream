@@ -67,6 +67,11 @@ pub fn tools() -> Value {
             "inputSchema": {"type": "object", "required": ["conversation_id"], "properties": {"conversation_id": {"type": "string"}}}
         },
         {
+            "name": "bluestream_persona",
+            "description": "Get the persona instructions and the user's knowledge base (profile, CV, notes). Call this before answering questions on the user's behalf, and follow the instructions exactly.",
+            "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
             "name": "bluestream_stream",
             "description": "Write a message piece by piece so it appears live on the other computer (and its phone teleprompter) while you produce it. First call: omit stream_id (pass reply_to to answer a message); it returns stream_id. Then call again with that stream_id and the next piece of text. Set done=true on the last call to deliver the whole text as one message.",
             "inputSchema": {"type": "object", "required": ["text"], "properties": {
@@ -145,6 +150,7 @@ pub fn call_tool(api: &ApiClient, name: &str, args: &Value) -> Result<Value, Str
                 ])
             ))
         }
+        "bluestream_persona" => api.get("/v1/kb/context"),
         "bluestream_stream" => {
             let text = s(args, "text").unwrap_or_default();
             let id = match s(args, "stream_id") {
@@ -233,7 +239,7 @@ mod tests {
         )
         .is_none());
         let list = respond(&api, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 8);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 9);
         let call = respond(&api, &json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bluestream_status"}})).unwrap();
         assert_eq!(
             call["result"]["isError"], true,

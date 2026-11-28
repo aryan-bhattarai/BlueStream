@@ -6,25 +6,89 @@ agent) can answer, and the answer **streams back live**, including onto a **phon
 
 Design and rationale: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-## Getting started
+## Quick start: two computers, one command each
 
-1. **Install on both computers.** They must be on the same Wi-Fi/LAN.
-   - Windows: `powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Autostart`
-     (builds with [Rust](https://rustup.rs)). It installs to `%LOCALAPPDATA%\Programs\bluestream`,
-     adds a Start-menu entry, puts `bluestream-cli` on PATH and starts the app.
-     `-Uninstall` removes it again.
-   - Linux / macOS: `scripts/install.sh` installs a background service plus `bluestream-cli`.
-2. **Pair them.**
-   - Computer **B** keeps the default, "Wait for the other computer". Its pairing code is in
-     Settings → Connection, or run `bluestream-cli pair`.
-   - On computer **A**, open Settings → Connection and choose **Connect to the other computer**.
-     Click B in **Found on your network** (or type its IP), enter B's pairing code, then **Apply & restart**.
-   - Headless: `bluestream --headless --mode connect --address <B's IP> --code <code>`.
-3. **Allow it through the firewall.** The first time, Windows asks whether bluestream may use
-   the network: allow it on **private** networks.
-4. **Phone teleprompter (optional).** Go to Settings → Teleprompter and scan the QR code with your phone.
-5. **Agents (optional).** In the Agent tab click **Add to Claude Code** and **Install skill**, or run
-   `bluestream-cli setup-agent`.
+Both computers must be on the same Wi-Fi/LAN.
+
+- **Main computer:** the one you use. Questions are sent from here; answers appear on its
+  phone teleprompter.
+- **Helper computer:** runs the AI agent that answers as you, from your profile.
+
+Set up the **helper first**, then the main computer. On each one:
+
+```sh
+git clone https://github.com/aryan-bhattarai/BlueStream && cd BlueStream
+
+# Linux / macOS
+scripts/install.sh
+
+# Windows (PowerShell)
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1
+```
+
+The installer:
+1. Installs Rust if it's missing (on Windows, also the C++ build tools; on Linux, a C compiler).
+2. Builds and installs bluestream.
+3. Sets it to start automatically (a systemd user service on Linux, sign-in startup on Windows).
+4. Starts the **setup wizard** (`bluestream-cli setup`; run it again any time).
+
+**On the helper, the wizard:**
+- shows this computer's address and **pairing code**;
+- sets up the agent: paste an **Anthropic API key** (console.anthropic.com → API keys; it's
+  checked, then stored only on this computer) and pick a model, or choose Claude Code / another
+  MCP agent instead;
+- fills in your **profile**, the agent's knowledge base: a form in your browser, or questions in
+  the terminal over SSH. It covers name, role, experience, skills, work history, education,
+  projects, stories, salary/notice, how you talk, and things to never mention, plus your
+  **CV** (PDF, .txt or .md; PDFs are read by Claude).
+
+**On the main computer, the wizard:**
+- finds the helper on the network and checks its pairing code;
+- turns on the phone teleprompter and prints a **QR code**. Scan it once; the link never changes.
+
+**Using it:** on the main computer, select the interviewer's question anywhere (or turn on select
+mode) and press **Ctrl+Alt+C**. The helper's agent answers in your voice and the answer streams
+onto your phone word by word.
+
+- Edit your profile later: `bluestream-cli profile` (opens the form).
+- Agent status / on / off: `bluestream-cli agent [on|off]`.
+
+### The answering agent
+
+The built-in agent (helper computer) calls the Claude API directly:
+- **Model:** `claude-opus-5-5` by default; Sonnet 5.5 or Haiku 5.5 can be chosen for speed.
+- **Persona:** answers as you, in first person: short (1–3 sentences), casual and human, with
+  no extra words, labels or formatting.
+- **Facts:** comes only from your knowledge base, and never invents employers, dates or numbers.
+  If something isn't covered, it says so the way a person would.
+- **Non-questions:** inputs that aren't something you'd respond to (noise, fragments) are skipped
+  silently.
+- **Context:** the last few exchanges go along with each question, so follow-ups make sense.
+- **Your data:** your profile and CV are sent to Claude with each question, with prompt caching
+  for speed and cost.
+
+To change how it answers, write your own instructions in `agent-instructions.md` in the data
+folder (the default is used while it's absent). Knowledge files live in the data folder's
+`knowledge/` subfolder; any extra `.md` or `.txt` you put there is used too.
+
+**No API key? Use an MCP agent instead.** Choose "Claude Code or another MCP agent" in the
+wizard. It registers bluestream's MCP server and installs the `bluestream-interviewee` skill.
+Then run `claude "/bluestream-interviewee"` on the helper: the agent loads your persona and
+knowledge base with the `bluestream_persona` tool and streams its answers with
+`bluestream_stream`. Any MCP client can do the same.
+
+> **Use it responsibly.** Many employers don't allow AI assistance during interviews. Check the
+> rules, or use it for mock interviews and practice.
+
+### Manual pairing (no wizard)
+
+- Computer **B** keeps "Wait for the other computer". Its code is in Settings → Connection, or
+  run `bluestream-cli pair`.
+- On **A**, Settings → Connection → **Connect to the other computer**: pick B from the list, enter
+  the code, then **Apply & restart**.
+- Headless: `bluestream --headless --mode connect --address <B's IP> --code <code>`.
+- The first time, Windows asks whether bluestream may use the network: allow it on **private**
+  networks.
 
 ## What the two programs are
 
@@ -116,8 +180,8 @@ bluestream-cli setup-agent     # installs the skill + registers the MCP server w
 ```
 
 The MCP tools are `bluestream_status`, `bluestream_list_messages`, `bluestream_send`,
-`bluestream_reply`, `bluestream_mark`, `bluestream_wait_for_message`, `bluestream_conversation`
-and `bluestream_stream`. The skill is [`skills/bluestream/SKILL.md`](skills/bluestream/SKILL.md),
+`bluestream_reply`, `bluestream_mark`, `bluestream_wait_for_message`, `bluestream_conversation`,
+`bluestream_stream` and `bluestream_persona`. The skill is [`skills/bluestream/SKILL.md`](skills/bluestream/SKILL.md),
 and `bluestream-cli skill` prints it.
 
 Scripts can use the CLI or the HTTP API on `127.0.0.1:47800`. Every request needs

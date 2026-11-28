@@ -23,6 +23,9 @@ USAGE:
   bluestream-cli pair                   this computer's address + pairing code
   bluestream-cli discover               bluestream computers found on the network
   bluestream-cli prompter               teleprompter link to open on a phone
+  bluestream-cli setup                  first-run wizard: pairing, agent, your profile
+  bluestream-cli profile                open the profile (knowledge base) form
+  bluestream-cli agent [on|off]         answering agent status / switch it on or off
   bluestream-cli mcp                    run as an MCP server on stdio (for AI agents)
   bluestream-cli setup-agent            install the agent skill + register with Claude Code
   bluestream-cli skill                  print the agent skill (for other agent frameworks)
@@ -66,6 +69,56 @@ fn run(args: &[String]) -> Result<(), String> {
     match args.split_first().map(|(c, r)| (c.as_str(), r)) {
         Some(("mcp", _)) => {
             mcp::run_stdio();
+            Ok(())
+        }
+        Some(("setup", rest)) => bluestream::setup::run(rest),
+        Some(("profile", _)) => {
+            let api = api()?;
+            let url = format!("http://127.0.0.1:{}/kb?k={}", api.port, api.token);
+            let opened = if cfg!(windows) {
+                std::process::Command::new("cmd")
+                    .args(["/C", "start", "", &url])
+                    .status()
+                    .is_ok_and(|s| s.success())
+            } else {
+                std::process::Command::new(if cfg!(target_os = "macos") {
+                    "open"
+                } else {
+                    "xdg-open"
+                })
+                .arg(&url)
+                .status()
+                .is_ok_and(|s| s.success())
+            };
+            if opened {
+                println!("Opened the profile form in your browser.");
+            } else {
+                println!("Open this link in a browser on this computer:\n  {url}");
+            }
+            Ok(())
+        }
+        Some(("agent", rest)) => {
+            let api = api()?;
+            let v = match rest.first().map(String::as_str) {
+                Some("on") => api.post("/v1/agent", &json!({"enabled": true}))?,
+                Some("off") => api.post("/v1/agent", &json!({"enabled": false}))?,
+                _ => api.get("/v1/agent")?,
+            };
+            println!(
+                "Agent:     {}",
+                if v["enabled"].as_bool().unwrap_or(false) {
+                    "on"
+                } else {
+                    "off"
+                }
+            );
+            println!(
+                "Model:     {} (speed: {})",
+                v["model"].as_str().unwrap_or("?"),
+                v["effort"].as_str().unwrap_or("?")
+            );
+            println!("API key:   {}", v["key"].as_str().unwrap_or("?"));
+            println!("Knowledge: {}", v["knowledge"].as_str().unwrap_or("?"));
             Ok(())
         }
         Some(("setup-agent", _)) => {

@@ -6,6 +6,9 @@ use std::process::Command;
 
 /// The agent skill ships inside the binary, so installs need no repo checkout.
 pub const SKILL_MD: &str = include_str!("../../../skills/bluestream/SKILL.md");
+/// Interview-mode skill for MCP agents (Claude Code etc.).
+pub const INTERVIEWEE_SKILL_MD: &str =
+    include_str!("../../../skills/bluestream-interviewee/SKILL.md");
 
 fn home() -> Option<PathBuf> {
     std::env::var_os("USERPROFILE")
@@ -29,6 +32,22 @@ pub fn install_skill() -> Result<PathBuf, String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     std::fs::write(&path, SKILL_MD).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+pub fn install_interviewee_skill() -> Result<PathBuf, String> {
+    let path = home()
+        .map(|h| {
+            h.join(".claude")
+                .join("skills")
+                .join("bluestream-interviewee")
+                .join("SKILL.md")
+        })
+        .ok_or("could not find your home folder")?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&path, INTERVIEWEE_SKILL_MD).map_err(|e| e.to_string())?;
     Ok(path)
 }
 

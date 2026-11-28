@@ -163,6 +163,13 @@ fn start_common(dir: &Path, cfg: &Config) -> (Common, Option<String>) {
             }
         });
     }
+    // The answering agent: settings are re-read from disk for each question,
+    // so changes from setup, the profile form or the panel apply immediately.
+    {
+        let cfg_dir = dir.to_path_buf();
+        let settings: crate::agent::SettingsFn = Arc::new(move || config::load(&cfg_dir).agent);
+        crate::agent::start(service.clone(), dir.to_path_buf(), settings);
+    }
     let common = Common {
         service,
         hub,
@@ -267,6 +274,7 @@ pub fn run_headless(args: &[String]) {
             let common = Arc::clone(&common);
             Arc::new(move || common.info(&info_cfg))
         }),
+        config_dir: Some(dir.clone()),
         ..Extras::default()
     };
     start_api(cfg.api_port, token, common.service.clone(), extras);
@@ -369,6 +377,8 @@ mod desktop {
             let cfg = {
                 let mut guard = self.settings.lock().map_err(|_| "settings lock poisoned")?;
                 f(&mut guard);
+                // Agent settings are edited on disk (form/API/setup): keep them.
+                guard.agent = config::load(&self.common.dir).agent;
                 guard.clone()
             };
             self.refresh_tray(&self.service.snapshot());
@@ -733,6 +743,7 @@ mod desktop {
                 let ctx = Arc::clone(&ctx);
                 Arc::new(move || ctx.info())
             }),
+            config_dir: Some(common.dir.clone()),
         };
         start_api(cfg.api_port, token, service.clone(), extras);
 

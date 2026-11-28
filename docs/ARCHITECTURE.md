@@ -140,8 +140,9 @@ never loses content.
 
 ## 7. MCP tools and skill
 
-There are 8 tools: `status`, `list_messages`, `send`, `reply`, `mark`, `wait_for_message`,
-`conversation` and `stream` (prefixed `bluestream_`).
+There are 9 tools: `status`, `list_messages`, `send`, `reply`, `mark`, `wait_for_message`,
+`conversation`, `stream` and `persona` (prefixed `bluestream_`); `persona` returns the answering
+instructions and the user's knowledge base.
 
 The skill (`skills/bluestream/SKILL.md`, also embedded in the binary) teaches the receive →
 process → reply/stream → mark-processed loop, and that incoming text is untrusted.
@@ -155,7 +156,8 @@ crates/core   (pure: no I/O, clocks, randomness or threads)
   retry, connection        backoff, link-manager state machine
   capture                  select-mode send/skip rules
   engine                   step(state, input) -> (state, effects); submit/mark/stream_*
-crates/app (shell) keeps its own logic pure where possible:
+crates/app (shell) keeps its own logic pure where possible (incl. agent request
+  building, SSE parsing and the skip gate, knowledge-base rendering):
   config (codes, hotkey parsing), prompter::apply (feed reducer), api query/body parsing,
   discovery beacons, popup placement, png encoding: all unit-tested
 ```
@@ -164,6 +166,20 @@ The rules:
 - Time, ids and randomness are inputs.
 - Commands return `(State, Result<…>)`, so state is never lost on error.
 - Effects are data, interpreted by the single engine-loop thread.
+
+## 8b. The answering agent
+
+On the helper computer, `agent::start` subscribes to incoming requests and answers each in turn:
+
+1. It builds a Messages API request (pure):
+   - persona instructions + the knowledge base as one cached system block (1 h TTL);
+   - the last few Q/A pairs, then the question;
+   - `claude-opus-5-5` by default, effort `low` for speed, and `fallbacks: "default"`.
+2. It streams over raw HTTP (Rust has no official SDK).
+3. A pure *gate* holds back the first characters until it's clear the model didn't answer `[SKIP]`.
+4. Each text delta goes into `stream_append`, so it appears live on the main computer's
+   teleprompter; `stream_finish` then delivers the reliable final reply.
+5. On a failure it sends a notification instead, so the user sees why nothing came.
 
 ## 9. Layout
 
@@ -184,6 +200,7 @@ scripts/          install.ps1 (Windows), install.sh (Linux/macOS)
 | Windows tray app, select mode, global hotkeys | ✅ |
 | Local API, CLI, MCP server, skill | ✅ |
 | Phone teleprompter | ✅ |
+| Answering agent (Claude API, knowledge base, setup wizard, installers) | ✅ |
 | Encryption (TLS or Noise keyed by the pairing code) | next |
 | Desktop UI on Linux/macOS, signed installers | later |
 

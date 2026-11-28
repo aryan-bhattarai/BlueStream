@@ -29,6 +29,8 @@ pub struct Extras {
     pub ui_screenshot: Option<ScreenshotHook>,
     /// Extra status fields: pairing code, teleprompter link, discovered computers…
     pub info: Option<Arc<dyn Fn() -> Value + Send + Sync>>,
+    /// Data folder: enables the knowledge-base and agent routes + the form.
+    pub config_dir: Option<std::path::PathBuf>,
 }
 
 // ---- pure: views -----------------------------------------------------------
@@ -240,9 +242,16 @@ fn handle(
     method: &str,
     path: &str,
     qs: &str,
-    body: &str,
+    raw: &[u8],
 ) -> (u16, Value) {
     let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    if let Some(dir) = &extras.config_dir {
+        if let Some(answer) = crate::kb_api::handle(dir, method, &segments, qs, raw) {
+            return answer;
+        }
+    }
+    let body_text = String::from_utf8_lossy(raw);
+    let body: &str = &body_text;
     let parse_body =
         || serde_json::from_str::<Value>(if body.trim().is_empty() { "{}" } else { body });
     let msg_id =
@@ -434,13 +443,35 @@ pub fn serve(port: u16, token: String, service: Service, extras: Extras) -> Resu
                     .any(|h| h.field.equiv("Authorization") && h.value.as_str() == expected);
                 let url = req.url().to_owned();
                 let (path, qs) = url.split_once('?').unwrap_or((&url, ""));
+                // The profile form opens in a browser, so its key is in the link.
+                if path == "/kb" && extras.config_dir.is_some() {
+                    let token = expected.trim_start_matches("Bearer ");
+                    let ok = crate::prompter::query_param(&url, "k")
+                        .is_some_and(|k| bluestream_transport::secrets_match(k, token));
+                    let (status, page) = if ok {
+                        (200, crate::kb_api::FORM)
+                    } else {
+                        (403, "Open this page from bluestream (it needs its key).")
+                    };
+                    let resp = tiny_http::Response::from_string(page).with_status_code(status);
+                    let resp = match tiny_http::Header::from_bytes(
+                        "Content-Type",
+                        "text/html; charset=utf-8",
+                    ) {
+                        Ok(h) => resp.with_header(h),
+                        Err(()) => resp,
+                    };
+                    let _ = req.respond(resp);
+                    continue;
+                }
                 let (status, body) = if authorized {
                     service.note_agent_call();
-                    let mut body = String::new();
+                    let mut body = Vec::new();
+                    // Large enough for a PDF CV upload.
                     let _ = req
                         .as_reader()
-                        .take(4 * 1024 * 1024)
-                        .read_to_string(&mut body);
+                        .take(32 * 1024 * 1024)
+                        .read_to_end(&mut body);
                     handle(&service, &extras, req.method().as_str(), path, qs, &body)
                 } else {
                     error(401, "unauthorized", "missing or wrong bearer token")
