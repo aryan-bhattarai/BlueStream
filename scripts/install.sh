@@ -24,7 +24,7 @@ SETUP_ARGS=()
 
 say()  { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m!!\033[0m %s\n' "$*" >&2; }
-ask_yes() { [ "$YES" = 1 ] && return 0; read -r -p "$1 [Y/n] " a; [ -z "$a" ] || [[ "$a" =~ ^[Yy] ]]; }
+ask_yes() { [ "$YES" = 1 ] && return 0; read -r -p "$1 [Y/n] " a || return 1; [ -z "$a" ] || [[ "$a" =~ ^[Yy] ]]; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
