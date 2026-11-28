@@ -474,7 +474,7 @@ fn answer(
     record: &Record,
 ) -> Result<Option<Turn>, String> {
     let key = load_key(dir)
-        .ok_or("no Anthropic API key on the helper computer — run `bluestream setup` there")?;
+        .ok_or("no Anthropic API key on the helper computer — add it with `bluestream-cli profile` or `bluestream-cli setup` there")?;
     let question = record.message.content.as_str().to_owned();
     let body = build_request(
         s,

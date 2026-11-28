@@ -537,7 +537,7 @@ fn setup_helper(flags: &Flags, dir: &Path, mut cfg: Config) -> Result<(), String
         }
     );
     println!("  Knowledge:     {}", kb::summary(&profile, chars));
-    println!("  Edit later:    bluestream profile   (opens the form)   ·   bluestream setup");
+    println!("  Edit later:    bluestream-cli profile   (opens the form)   ·   bluestream-cli setup");
     println!("\nNext: run the installer on the main computer and choose \"Main computer\".");
     Ok(())
 }
