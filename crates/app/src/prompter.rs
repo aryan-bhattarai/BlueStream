@@ -346,6 +346,7 @@ pub const PAGE: &str = r##"<!doctype html>
   .meta { font-size: 13px; color: #8a8a8a; letter-spacing: .04em; text-transform: uppercase; margin-bottom: .3em; }
   .text { font-size: var(--size); line-height: 1.35; font-weight: 500; }
   .item.out .text { font-size: calc(var(--size) * .55); color: #9aa4ad; font-weight: 400; }
+  .item .text.code { font-family: ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace; font-size: calc(var(--size) * .62); line-height: 1.3; font-weight: 400; white-space: pre; overflow-x: auto; }
   .item.live .text::after { content: "▍"; color: #4cc2ff; animation: blink 1s steps(1) infinite; }
   @keyframes blink { 50% { opacity: 0; } }
   body.hide-mine .item.out { display: none; }
@@ -407,6 +408,14 @@ pub const PAGE: &str = r##"<!doctype html>
     return `${what} · ${who} · ${when}${it.live ? " · live" : ""}`;
   }
 
+  // Code answers (coding problems) are shown in a monospace font, without markdown fences.
+  function show(el, text) {
+    const t = text.replace(/^\s*```[a-zA-Z0-9]*\n?/, "").replace(/\n?```\s*$/, "");
+    const node = el.querySelector(".text");
+    node.textContent = t;
+    node.classList.toggle("code", /^\s*(class |def |import |from |n\s*=|for |if |#)/.test(t) || /\n {4}\S/.test(t));
+  }
+
   function render(it) {
     let el = items.get(it.id);
     if (!el) {
@@ -419,7 +428,7 @@ pub const PAGE: &str = r##"<!doctype html>
     el.dataset.live = it.live ? "1" : "";
     el._it = it;
     el.querySelector(".meta").textContent = label(it);
-    el.querySelector(".text").textContent = it.text;
+    show(el, it.text);
     while (items.size > 40) { const [id, first] = items.entries().next().value; first.remove(); items.delete(id); }
     empty.style.display = items.size ? "none" : "block";
   }
@@ -434,7 +443,7 @@ pub const PAGE: &str = r##"<!doctype html>
     else if (msg.type === "item") render(msg.item);
     else if (msg.type === "delta") {
       const el = items.get(msg.id);
-      if (el) { el._it.text += msg.text; el.querySelector(".text").textContent = el._it.text; }
+      if (el) { el._it.text += msg.text; show(el, el._it.text); }
     } else if (msg.type === "off") { status("teleprompter turned off"); }
     empty.style.display = items.size ? "none" : "block";
     followNow();
