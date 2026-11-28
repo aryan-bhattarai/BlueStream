@@ -117,7 +117,7 @@ Every question can be answered with a flag instead, for scripted or unattended s
 | `--voice` | (main) `on` · `off`: listen to the call |
 | `--voice-provider` | `gemini` · `groq` · `openai` · `custom` (speech-to-text) |
 | `--voice-key` | the speech-to-text service's API key |
-| `--voice-model` | e.g. `gemini-3.1-flash-lite`, `whisper-large-v3-turbo`, `gpt-4o-transcribe` |
+| `--voice-model` | e.g. `gemini-3.5-flash-lite`, `whisper-large-v3-turbo`, `gpt-4o-transcribe` |
 | `--voice-base-url` | endpoint for `custom` (e.g. a local Whisper server) |
 | `--voice-language` | spoken language, e.g. `en` (default: detect) |
 | `--voice-vocab` | names/terms likely to come up, comma-separated |
@@ -128,7 +128,7 @@ Examples:
 ```sh
 # Helper using Gemini, no questions asked
 bluestream-cli setup --role helper --agent api --provider gemini \
-  --api-key "$GEMINI_API_KEY" --model gemini-3.1-flash-lite --profile browser --yes
+  --api-key "$GEMINI_API_KEY" --model gemini-3.5-flash-lite --profile browser --yes
 
 # Helper using Qwen
 bluestream-cli setup --role helper --provider qwen --api-key "$DASHSCOPE_API_KEY" --model qwen-plus
@@ -162,6 +162,14 @@ How it answers:
   - If it isn't sure, it says so briefly instead of making things up.
 - **Mixed questions** ("How did you use Kafka at your last job?"): the technology is explained
   correctly, but what *you* did comes only from your profile.
+- **Coding problems** (LeetCode / HackerRank-style: a problem statement, examples, constraints, or
+  just the problem's name like "Two Sum"): the answer is **only the Python 3 solution code**.
+  - Nothing else: no explanation, comments or markdown.
+  - It uses the problem's signature (e.g. LeetCode's `class Solution`), or a full stdin program
+    for HackerRank-style input, with the best time complexity.
+  - The teleprompter shows code in a monospace font.
+  - Conceptual questions ("What is a hash map?", "How does quicksort work?") are still answered
+    out loud, without code.
 - **Things to never claim:** anything listed under *Do NOT mention* in your profile is respected.
 - **Non-questions:** noise and fragments ("uh so yeah") are skipped silently.
 - **Follow-ups:** the last few exchanges go along with each question, so follow-ups make sense.
@@ -183,7 +191,7 @@ ones your key can use.
 | Provider | `--provider` | Get a key | Suggested model (or any other) | Reads PDF CVs |
 |---|---|---|---|---|
 | Anthropic Claude | `anthropic` | console.anthropic.com → API keys | `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5` | ✅ |
-| Google Gemini | `gemini` | aistudio.google.com → Get API key | `gemini-3.1-flash-lite` (fast), or another Gemini model | ✅ |
+| Google Gemini | `gemini` | aistudio.google.com → Get API key | `gemini-3.5-flash-lite` (fast), or another Gemini model | ✅ |
 | OpenAI | `openai` | platform.openai.com → API keys | any chat model | use .txt/.md |
 | Qwen (Alibaba Cloud Model Studio) | `qwen` | Model Studio → API keys | `qwen-plus`, `qwen-max`, `qwen-turbo`… | use .txt/.md |
 | OpenRouter | `openrouter` | openrouter.ai → Keys | any listed, e.g. `qwen/…`, `meta-llama/…` | use .txt/.md |
@@ -196,6 +204,10 @@ Notes:
 - **Speed matters in a live interview.** Fast models (Gemini Flash-Lite, Claude Haiku, Groq)
   start answering in about a second. Choose the **Answer speed** "Fastest" setting (`effort`
   low) for live use.
+  - With `gemini-3.5-flash-lite`, the answer reached the teleprompter in a median of **2.6 s**
+    (2.3–3.0 s) after the question was sent.
+  - The app itself adds only about 20 ms; the rest is the model. Busy models (e.g.
+    `gemini-4-hydrogen` in testing) can take far longer or fail.
 - **Keys are stored per provider.** Switching providers doesn't lose the other keys. Keys can
   also come from environment variables: `BLUESTREAM_API_KEY` (any provider),
   `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` / `GOOGLE_API_KEY`, or `OPENAI_API_KEY`.
@@ -246,7 +258,7 @@ bluestream-cli voice off
 
 | Speech-to-text (`--provider`) | Default model | Key | Notes |
 |---|---|---|---|
-| `gemini` | `gemini-3.1-flash-lite` | the same Google AI Studio key as the agent | very accurate; about 2–3 s per question |
+| `gemini` | `gemini-3.5-flash-lite` | the same Google AI Studio key as the agent | very accurate; about 2–3 s per question |
 | `groq` | `whisper-large-v3-turbo` | console.groq.com | Whisper, very fast |
 | `openai` | `gpt-4o-transcribe` (or `whisper-1`) | platform.openai.com | very accurate |
 | `custom` + `--base-url` | `whisper-1` | if needed | any OpenAI-compatible `/audio/transcriptions` server, e.g. a local Whisper server |
@@ -394,7 +406,7 @@ sent). The status is one of `queued`, `sent`, `delivered`, `read`, `processed` o
 
 ```sh
 bluestream-cli setup                                   # interactive
-bluestream-cli setup --role helper --provider gemini --api-key "$GEMINI_API_KEY" --model gemini-3.1-flash-lite --yes
+bluestream-cli setup --role helper --provider gemini --api-key "$GEMINI_API_KEY" --model gemini-3.5-flash-lite --yes
 bluestream-cli agent off
 ```
 
@@ -706,7 +718,7 @@ then restart bluestream.
 | ⚠ *the API key was rejected* | Wrong or revoked key, or a key for a different provider. Create a new key. |
 | ⚠ *model … isn't available* / *not found* | Wrong model id: click **List models** in the form, or check the provider's model list. |
 | ⚠ *rate limited* / *API error 503* | The provider is busy (retried automatically). Try again, or choose a lighter or faster model. |
-| Answers are slow | Choose a faster model (e.g. `gemini-3.1-flash-lite`, `claude-haiku-5-5`, a Groq model) and **Fastest** speed. |
+| Answers are slow | Choose a faster model (e.g. `gemini-3.5-flash-lite`, `claude-haiku-5-5`, a Groq model) and **Fastest** speed. |
 | Answers invent things about you | Add more detail to your profile and list what to avoid under *Do NOT mention*. |
 | Voice: nothing is sent | Run `bluestream-cli voice`: is it listening, and does the level move when the interviewer talks? Is the call playing on the device it's listening to? Pin it with `voice set --device`. Check with `voice test`. |
 | Voice: questions are split in two | The interviewer pauses mid-sentence. Raise the pause, e.g. `voice set --pause 1500`. |

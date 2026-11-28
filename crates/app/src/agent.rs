@@ -77,7 +77,7 @@ impl Provider {
     pub fn default_model(self) -> &'static str {
         match self {
             Provider::Anthropic => "claude-opus-5-5",
-            Provider::Gemini => "gemini-3.1-flash-lite",
+            Provider::Gemini => "gemini-3.5-flash-lite",
             Provider::Openai => "",
         }
     }
@@ -114,7 +114,7 @@ pub const PRESETS: [Preset; 9] = [
         name: "Google Gemini",
         provider: Provider::Gemini,
         base_url: "",
-        model: "gemini-3.1-flash-lite",
+        model: "gemini-3.5-flash-lite",
         key_url: "aistudio.google.com → Get API key",
     },
     Preset {

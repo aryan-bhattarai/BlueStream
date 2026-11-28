@@ -63,7 +63,7 @@ impl Default for VoiceSettings {
             enabled: false,
             provider: Provider::Gemini,
             base_url: String::new(),
-            model: "gemini-3.1-flash-lite".into(),
+            model: "gemini-3.5-flash-lite".into(),
             language: String::new(),
             pause_ms: 1000,
             vocabulary: String::new(),
@@ -88,7 +88,7 @@ pub const STT_PRESETS: [SttPreset; 4] = [
         id: "gemini",
         provider: Provider::Gemini,
         base_url: "",
-        model: "gemini-3.1-flash-lite",
+        model: "gemini-3.5-flash-lite",
     },
     SttPreset {
         name: "Groq Whisper large-v3-turbo (very fast)",
@@ -1047,7 +1047,7 @@ mod tests {
         let r = stt_request(&g, "gk", b"RIFF", "Tell me about yourself.");
         assert!(r
             .url
-            .ends_with("/v1beta/models/gemini-3.1-flash-lite:generateContent"));
+            .ends_with("/v1beta/models/gemini-3.5-flash-lite:generateContent"));
         let body: Value = serde_json::from_slice(&r.body).unwrap();
         assert_eq!(
             body["contents"][0]["parts"][0]["inline_data"]["mime_type"],

@@ -268,7 +268,7 @@ pub const FORM: &str = r##"<!doctype html>
 <label for="api_key">API key</label>
 <div class="inline"><input id="api_key" type="password" placeholder="leave empty to keep the saved one" autocomplete="off"><span id="keystate" class="hint"></span></div>
 <label for="model">Model</label>
-<div class="inline"><input id="model" list="modellist" placeholder="model id, e.g. gemini-3.1-flash-lite"><button class="secondary" id="loadmodels" type="button">List models</button></div>
+<div class="inline"><input id="model" list="modellist" placeholder="model id, e.g. gemini-3.5-flash-lite"><button class="secondary" id="loadmodels" type="button">List models</button></div>
 <datalist id="modellist"></datalist>
 <p class="hint">Any model your provider offers. "List models" shows the ones your key can use. Fast models suit live interviews.</p>
 <label for="effort">Answer speed</label><select id="effort"><option value="low">Fastest (recommended live)</option><option value="medium">Balanced</option><option value="high">Most careful</option></select>
