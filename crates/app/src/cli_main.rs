@@ -113,7 +113,9 @@ fn run(args: &[String]) -> Result<(), String> {
                 }
             );
             println!(
-                "Model:     {} (speed: {})",
+                "AI:        {} · {} · model {} (speed: {})",
+                v["provider"].as_str().unwrap_or("?"),
+                v["base_url"].as_str().unwrap_or("?"),
                 v["model"].as_str().unwrap_or("?"),
                 v["effort"].as_str().unwrap_or("?")
             );

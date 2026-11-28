@@ -1,7 +1,7 @@
 //! Local API routes for the knowledge base and the answering agent, plus the
 //! browser form used during setup (`/kb?k=<api token>`, localhost only).
 
-use crate::agent::{self, AgentSettings, MODELS};
+use crate::agent::{self, AgentSettings, PRESETS};
 use crate::config;
 use crate::kb::{self, Profile};
 use serde_json::{json, Value};
@@ -17,31 +17,72 @@ fn err(status: u16, msg: impl Into<String>) -> (u16, Value) {
 /// Agent status for UIs (never returns the key itself).
 pub fn agent_view(dir: &Path) -> Value {
     let cfg = config::load(dir);
-    let key = agent::load_key(dir);
+    let s = &cfg.agent;
+    let key = agent::load_key(dir, s);
     let profile = kb::load_profile(dir);
     let kb_chars = kb::load(dir).chars().count();
     json!({
-        "enabled": cfg.agent.enabled,
-        "model": cfg.agent.model,
-        "effort": cfg.agent.effort,
+        "enabled": s.enabled,
+        "provider": s.provider.id(),
+        "base_url": agent::base_url(s),
+        "model": s.model,
+        "effort": s.effort,
+        "key_required": agent::key_required(s),
         "key_set": key.is_some(),
         "key": agent::mask_key(key.as_deref().unwrap_or("")),
         "knowledge": kb::summary(&profile, kb_chars),
         "knowledge_chars": kb_chars,
-        "models": MODELS.iter().map(|(id, d)| json!({"id": id, "label": d})).collect::<Vec<_>>(),
+        "presets": PRESETS.iter().map(|p| json!({
+            "name": p.name, "provider": p.provider.id(),
+            "base_url": if p.base_url.is_empty() && p.name.starts_with("Other") { String::new() } else if p.base_url.is_empty() { p.provider.default_base().to_owned() } else { p.base_url.to_owned() },
+            "model": p.model, "key_url": p.key_url,
+        })).collect::<Vec<_>>(),
     })
 }
 
-/// Pure: apply a settings patch (`enabled`, `model`, `effort`).
+/// Pure: apply a settings patch (`enabled`, `provider`, `base_url`, `model`, `effort`).
 pub fn patch_settings(s: AgentSettings, patch: &Value) -> Result<AgentSettings, String> {
-    let model = match patch.get("model").and_then(Value::as_str) {
-        Some(m) if MODELS.iter().any(|(id, _)| *id == m) => m.to_owned(),
-        Some(m) => return Err(format!("unknown model {m}")),
-        None => s.model.clone(),
+    // "provider" may also be a preset name (qwen, groq, ollama…), which implies its endpoint.
+    let preset = match patch.get("provider").and_then(Value::as_str) {
+        Some(p) => Some(agent::preset_for(p).ok_or(format!("unknown provider {p} (use anthropic, gemini, openai, qwen, openrouter, groq, deepseek or ollama)"))?),
+        None => None,
+    };
+    let provider = preset.map_or(s.provider, |p| p.provider);
+    let base_url = match patch.get("base_url").and_then(Value::as_str) {
+        Some(b)
+            if b.trim().is_empty()
+                || b.trim().starts_with("http://")
+                || b.trim().starts_with("https://") =>
+        {
+            b.trim().trim_end_matches('/').to_owned()
+        }
+        Some(b) => {
+            return Err(format!(
+                "the endpoint must start with http:// or https:// (got {b})"
+            ))
+        }
+        None => match preset {
+            Some(p) if !p.base_url.is_empty() => p.base_url.to_owned(),
+            Some(_) if provider != s.provider => String::new(),
+            _ => s.base_url.clone(),
+        },
+    };
+    let base_url = if base_url == provider.default_base() {
+        String::new()
+    } else {
+        base_url
+    };
+    let model = match patch.get("model").and_then(Value::as_str).map(str::trim) {
+        Some(m) if !m.is_empty() && m.chars().all(|c| c.is_ascii_graphic()) => m.to_owned(),
+        Some("") | None if provider != s.provider || base_url != s.base_url => preset
+            .map_or(provider.default_model(), |p| p.model)
+            .to_owned(),
+        Some("") | None => s.model.clone(),
+        Some(m) => return Err(format!("invalid model name {m:?}")),
     };
     let effort = match patch.get("effort").and_then(Value::as_str) {
         Some(e @ ("low" | "medium" | "high")) => e.to_owned(),
-        Some(e) => return Err(format!("effort must be low, medium or high, not {e}")),
+        Some(e) => return Err(format!("speed must be low, medium or high, not {e}")),
         None => s.effort.clone(),
     };
     let enabled = patch
@@ -50,6 +91,8 @@ pub fn patch_settings(s: AgentSettings, patch: &Value) -> Result<AgentSettings, 
         .unwrap_or(s.enabled);
     Ok(AgentSettings {
         enabled,
+        provider,
+        base_url,
         model,
         effort,
         ..s
@@ -60,14 +103,26 @@ pub fn patch_settings(s: AgentSettings, patch: &Value) -> Result<AgentSettings, 
 pub fn update_agent(dir: &Path, patch: &Value) -> Result<Value, String> {
     let cfg = config::load(dir);
     let settings = patch_settings(cfg.agent.clone(), patch)?;
-    if let Some(key) = patch
+    let new_key = patch
         .get("api_key")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|k| !k.is_empty())
-    {
-        agent::verify(&settings.api_base, key, &settings.model)?;
-        agent::save_key(dir, key)?;
+        .filter(|k| !k.is_empty());
+    let changed_backend = settings.provider != cfg.agent.provider
+        || settings.base_url != cfg.agent.base_url
+        || settings.model != cfg.agent.model;
+    match (new_key, changed_backend) {
+        (Some(key), _) => {
+            agent::verify(&settings, key)?;
+            agent::save_key(dir, &settings, key)?;
+        }
+        // Switching provider/model with an already-saved key: check it still works.
+        (None, true) => {
+            if let Some(key) = agent::load_key(dir, &settings) {
+                agent::verify(&settings, &key)?;
+            }
+        }
+        (None, false) => {}
     }
     config::save(
         dir,
@@ -77,6 +132,26 @@ pub fn update_agent(dir: &Path, patch: &Value) -> Result<Value, String> {
         },
     )?;
     Ok(agent_view(dir))
+}
+
+/// Models a key can use: `{provider, base_url?, api_key?}`; falls back to the saved key.
+pub fn models_for(dir: &Path, req: &Value) -> Result<Vec<String>, String> {
+    let cfg = config::load(dir);
+    let probe = AgentSettings {
+        model: "x".into(),
+        ..patch_settings(cfg.agent, req)?
+    };
+    let key = req
+        .get("api_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(str::to_owned)
+        .or_else(|| agent::load_key(dir, &probe));
+    match (key, agent::key_required(&probe)) {
+        (None, true) => Err("enter the API key first".into()),
+        (key, _) => agent::list_models(&probe, key.as_deref().unwrap_or("")),
+    }
 }
 
 /// Routes under `/v1/kb` and `/v1/agent`. `None` = not ours.
@@ -128,8 +203,11 @@ pub fn handle(
                     let renamed = tmp.with_extension("");
                     std::fs::rename(&tmp, &renamed).map_err(|e| e.to_string())?;
                     let cfg = config::load(dir);
-                    let out =
-                        agent::cv_to_text(&renamed, &cfg.agent, agent::load_key(dir).as_deref());
+                    let out = agent::cv_to_text(
+                        &renamed,
+                        &cfg.agent,
+                        agent::load_key(dir, &cfg.agent).as_deref(),
+                    );
                     let _ = std::fs::remove_file(&renamed);
                     out
                 });
@@ -149,6 +227,9 @@ pub fn handle(
         ("POST", ["v1", "agent"]) => json_body()
             .and_then(|b| update_agent(dir, &b))
             .map(|v| (200, v)),
+        ("POST", ["v1", "agent", "models"]) => json_body()
+            .and_then(|b| models_for(dir, &b))
+            .map(|m| (200, json!({"models": m}))),
         _ => return None,
     };
     Some(result.unwrap_or_else(|e| err(400, e)))
@@ -179,14 +260,18 @@ pub const FORM: &str = r##"<!doctype html>
 <p class="hint">The answering agent speaks as you, using only what you write here and in your CV. Be specific — names, dates, numbers, stories. Everything stays on this computer except what is sent to Claude to answer a question.</p>
 
 <div class="card">
-<h2>Claude (the agent)</h2>
-<label for="api_key">Anthropic API key</label>
-<div class="inline"><input id="api_key" type="password" placeholder="sk-ant-…  (leave empty to keep the current one)" autocomplete="off"><span id="keystate" class="hint"></span></div>
-<p class="hint">Get one at console.anthropic.com → API keys. It is checked, then saved on this computer only.</p>
-<div class="row">
-  <div><label for="model">Model</label><select id="model"></select></div>
-  <div><label for="effort">Answer speed</label><select id="effort"><option value="low">Fastest (recommended live)</option><option value="medium">Balanced</option><option value="high">Most careful</option></select></div>
-</div>
+<h2>The AI that answers for you</h2>
+<label for="preset">Provider</label>
+<select id="preset"></select>
+<p class="hint" id="keyhint"></p>
+<div id="baserow"><label for="base_url">Endpoint (OpenAI-compatible)</label><input id="base_url" placeholder="https://…/v1"></div>
+<label for="api_key">API key</label>
+<div class="inline"><input id="api_key" type="password" placeholder="leave empty to keep the saved one" autocomplete="off"><span id="keystate" class="hint"></span></div>
+<label for="model">Model</label>
+<div class="inline"><input id="model" list="modellist" placeholder="model id, e.g. gemini-3.1-flash-lite"><button class="secondary" id="loadmodels" type="button">List models</button></div>
+<datalist id="modellist"></datalist>
+<p class="hint">Any model your provider offers. "List models" shows the ones your key can use. Fast models suit live interviews.</p>
+<label for="effort">Answer speed</label><select id="effort"><option value="low">Fastest (recommended live)</option><option value="medium">Balanced</option><option value="high">Most careful</option></select>
 <label class="inline" style="font-weight:400"><input id="enabled" type="checkbox" style="width:auto"> Answer incoming questions automatically</label>
 </div>
 
@@ -212,7 +297,7 @@ pub const FORM: &str = r##"<!doctype html>
 
 <div class="card">
 <h2>CV / résumé</h2>
-<p class="hint">Upload a PDF, .txt or .md (PDFs are read by Claude, so set the API key first), or paste the text.</p>
+<p class="hint">Upload a PDF, .txt or .md (PDFs are read by Claude or Gemini, so set the API key first), or paste the text.</p>
 <div class="inline"><input id="cvfile" type="file" accept=".pdf,.txt,.md"><button class="secondary" id="upload" type="button">Upload</button></div>
 <label for="cv">CV text</label><textarea id="cv" class="tall"></textarea>
 </div>
@@ -230,11 +315,42 @@ async function api(method, path, body, raw) {
   if (!r.ok) throw new Error(j.error?.message || ("HTTP " + r.status));
   return j;
 }
-function showAgent(a) {
-  $("model").innerHTML = a.models.map(m => `<option value="${m.id}">${m.label}</option>`).join("");
-  $("model").value = a.model; $("effort").value = a.effort; $("enabled").checked = a.enabled;
-  $("keystate").textContent = a.key_set ? "saved: " + a.key : "no key yet";
+let presets = [];
+function presetIndexFor(a) {
+  const exact = presets.findIndex(p => p.provider === a.provider && p.base_url && p.base_url.replace(/\/$/, "") === a.base_url);
+  if (exact >= 0) return exact;
+  return a.provider === "openai" ? presets.findIndex(p => p.name.startsWith("Other")) : presets.findIndex(p => p.provider === a.provider);
 }
+function onPreset(fill) {
+  const p = presets[$("preset").value];
+  $("baserow").style.display = p.provider === "openai" ? "" : "none";
+  if (fill) { $("base_url").value = p.base_url; if (p.model) $("model").value = p.model; else $("model").value = ""; }
+  $("keyhint").textContent = p.key_url ? "Get a key: " + p.key_url : (p.name.startsWith("Ollama") ? "Runs on this computer — no key needed (install Ollama and pull a model first)." : "");
+}
+function showAgent(a) {
+  presets = a.presets;
+  $("preset").innerHTML = presets.map((p, i) => `<option value="${i}">${p.name}</option>`).join("");
+  $("preset").value = Math.max(0, presetIndexFor(a));
+  onPreset(false);
+  $("base_url").value = a.base_url; $("model").value = a.model; $("effort").value = a.effort; $("enabled").checked = a.enabled;
+  $("keystate").textContent = a.key_set ? "saved: " + a.key : (a.key_required ? "no key yet" : "not needed");
+}
+$("preset").onchange = () => onPreset(true);
+function agentPatch() {
+  const p = presets[$("preset").value];
+  const patch = { provider: p.provider, base_url: p.provider === "openai" ? $("base_url").value.trim() : "", model: $("model").value.trim(), effort: $("effort").value, enabled: $("enabled").checked };
+  if ($("api_key").value.trim()) patch.api_key = $("api_key").value.trim();
+  return patch;
+}
+$("loadmodels").onclick = async () => {
+  say("Asking the provider which models your key can use…");
+  try {
+    const r = await api("POST", "/v1/agent/models", agentPatch());
+    $("modellist").innerHTML = r.models.map(m => `<option value="${m}">`).join("");
+    say(r.models.length + " models available — click the Model box to pick one");
+    $("model").focus();
+  } catch (e) { say(e.message, true); }
+};
 async function load() {
   const [kb, a] = await Promise.all([api("GET", "/v1/kb"), api("GET", "/v1/agent")]);
   fields.forEach(f => $(f).value = kb.profile[f] || "");
@@ -246,8 +362,8 @@ $("save").onclick = async () => {
   try {
     const profile = Object.fromEntries(fields.map(f => [f, $(f).value]));
     await api("POST", "/v1/kb", { profile, cv: $("cv").value });
-    const patch = { model: $("model").value, effort: $("effort").value, enabled: $("enabled").checked };
-    if ($("api_key").value.trim()) { say("Checking the API key…"); patch.api_key = $("api_key").value.trim(); }
+    const patch = agentPatch();
+    if (patch.api_key || patch.model) say("Checking the provider and model…");
     showAgent(await api("POST", "/v1/agent", patch));
     $("api_key").value = "";
     say("Saved ✓  You can close this page.");
@@ -267,17 +383,45 @@ load().catch(e => say("Could not load: " + e.message, true));
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::Provider;
 
     #[test]
     fn settings_patch_validates() {
         let s = AgentSettings::default();
         let p = patch_settings(
             s.clone(),
-            &json!({"enabled": true, "model": "claude-haiku-5-5", "effort": "medium"}),
+            &json!({"enabled": true, "provider": "gemini", "effort": "medium"}),
         )
         .unwrap();
-        assert!(p.enabled && p.model == "claude-haiku-5-5" && p.effort == "medium");
-        assert!(patch_settings(s.clone(), &json!({"model": "gpt-5"})).is_err());
+        assert!(p.enabled && p.provider == Provider::Gemini && p.effort == "medium");
+        assert_eq!(
+            p.model,
+            Provider::Gemini.default_model(),
+            "switching provider picks its default model"
+        );
+        let q = patch_settings(s.clone(), &json!({"provider": "openai", "base_url": "https://openrouter.ai/api/v1/", "model": "qwen/qwen3-235b"})).unwrap();
+        assert_eq!(
+            (q.base_url.as_str(), q.model.as_str()),
+            ("https://openrouter.ai/api/v1", "qwen/qwen3-235b")
+        );
+        let d = patch_settings(
+            s.clone(),
+            &json!({"provider": "gemini", "base_url": "https://generativelanguage.googleapis.com"}),
+        )
+        .unwrap();
+        assert_eq!(d.base_url, "", "the default endpoint is stored as default");
+        let qw = patch_settings(s.clone(), &json!({"provider": "qwen"})).unwrap();
+        assert_eq!(
+            (qw.provider, qw.base_url.as_str(), qw.model.as_str()),
+            (
+                Provider::Openai,
+                "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+                "qwen-plus"
+            )
+        );
+        assert!(patch_settings(s.clone(), &json!({"provider": "mystery"})).is_err());
+        assert!(patch_settings(s.clone(), &json!({"base_url": "ftp://x"})).is_err());
+        assert!(patch_settings(s.clone(), &json!({"model": "bad model"})).is_err());
         assert!(patch_settings(s.clone(), &json!({"effort": "max"})).is_err());
         assert_eq!(patch_settings(s.clone(), &json!({})).unwrap(), s);
     }
@@ -306,8 +450,8 @@ mod tests {
         let (s, _) = handle(&dir, "POST", &["v1", "kb", "cv"], "name=cv.docx", b"x").unwrap();
         assert_eq!(s, 400, "unsupported formats are refused");
         let (_, a) = handle(&dir, "GET", &["v1", "agent"], "", b"").unwrap();
-        assert_eq!(a["key_set"], agent::load_key(&dir).is_some());
         assert!(a["knowledge"].as_str().unwrap().starts_with("Sam Lee"));
+        assert_eq!(a["presets"].as_array().unwrap().len(), PRESETS.len());
         assert!(handle(&dir, "GET", &["v1", "status"], "", b"").is_none());
         let _ = std::fs::remove_dir_all(dir);
     }

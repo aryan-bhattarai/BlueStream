@@ -586,7 +586,7 @@ impl Panel {
                     section(ui, "Answering agent (on this computer)");
                     hint(ui, "Answers incoming questions as you, from your profile, streaming to the other computer's teleprompter. Usually runs on the helper computer.");
                     let mut on = status["enabled"].as_bool().unwrap_or(false);
-                    let key_set = status["key_set"].as_bool().unwrap_or(false);
+                    let key_set = status["key_set"].as_bool().unwrap_or(false) || status["key_required"] == false;
                     ui.add_enabled_ui(key_set, |ui| {
                         if ui.checkbox(&mut on, "Answer incoming questions automatically").changed() {
                             if let Err(e) = crate::kb_api::update_agent(&dir, &serde_json::json!({"enabled": on})) {
@@ -595,12 +595,13 @@ impl Panel {
                         }
                     });
                     hint(ui, format!(
-                        "Model: {} · API key: {} · Knowledge: {}",
+                        "AI: {} / {} · API key: {} · Knowledge: {}",
+                        status["provider"].as_str().unwrap_or("?"),
                         status["model"].as_str().unwrap_or("?"),
                         status["key"].as_str().unwrap_or("?"),
                         status["knowledge"].as_str().unwrap_or("?")
                     ));
-                    if ui.button("Edit profile, CV & API key…").on_hover_text("Opens the form in your browser").clicked() {
+                    if ui.button("Edit profile, CV, AI provider & key…").on_hover_text("Opens the form in your browser").clicked() {
                         open_uri(&format!("http://127.0.0.1:{}/kb?k={}", self.ctx.settings().api_port, self.ctx.token));
                     }
                 });

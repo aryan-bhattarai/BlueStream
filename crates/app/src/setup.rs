@@ -4,15 +4,15 @@
 //!    phone teleprompter) or helper (runs the answering agent).
 //! 2. Connection: the helper waits and shows a pairing code; the main
 //!    computer finds the helper on the network and checks the code.
-//! 3. Agent (helper): Anthropic API key + model, or an MCP agent such as
-//!    Claude Code.
+//! 3. Agent (helper): AI provider (Claude, Gemini, any OpenAI-compatible
+//!    endpoint), API key and model, or an MCP agent such as Claude Code.
 //! 4. Profile (helper): the knowledge-base form in a browser, or questions here.
 //!
 //! Every question can be answered with a flag instead, for scripted installs:
-//! `--role main|helper --name N --peer HOST --code CODE --api-key K
-//!  --model M --profile browser|terminal|skip --yes`.
+//! `--role main|helper --name N --peer HOST --code CODE --provider P
+//!  --base-url URL --api-key K --model M --profile browser|terminal|skip --yes`.
 
-use crate::agent::{self, MODELS};
+use crate::agent;
 use crate::client::ApiClient;
 use crate::config::{self, Config, ConnectionMode};
 use crate::kb::{self, Profile};
@@ -390,12 +390,10 @@ fn setup_helper(flags: &Flags, dir: &Path, mut cfg: Config) -> Result<(), String
         Some("api") | Some("1") => 0,
         Some("mcp") | Some("2") => 1,
         Some("skip") | Some("3") => 2,
-        _ if flags.get("api-key").is_some() || flags.yes() => 0,
+        _ if flags.get("api-key").is_some() || flags.get("provider").is_some() || flags.yes() => 0,
         _ => {
             println!("How should questions be answered on this computer?");
-            println!(
-                "  1) Built-in agent with an Anthropic API key (recommended — works by itself)"
-            );
+            println!("  1) Built-in agent with an AI API key — Claude, Gemini, OpenAI, Qwen, OpenRouter, Groq, DeepSeek, Ollama… (recommended)");
             println!("  2) Claude Code or another MCP agent (no API key here; you run the agent)");
             println!("  3) Skip for now");
             loop {
@@ -405,31 +403,19 @@ fn setup_helper(flags: &Flags, dir: &Path, mut cfg: Config) -> Result<(), String
             }
         }
     };
-    let mut key: Option<String> = agent::load_key(dir);
+    let mut key: Option<String> = agent::load_key(dir, &cfg.agent);
     match choice {
         0 => {
-            let model_idx = match flags.get("model") {
-                Some(m) => MODELS
-                    .iter()
-                    .position(|(id, _)| *id == m)
-                    .ok_or(format!("unknown model {m}"))?,
-                None if flags.yes() => 0,
-                None => {
-                    MODELS
-                        .iter()
-                        .enumerate()
-                        .for_each(|(i, (_, d))| println!("  {}) {d}", i + 1));
-                    loop {
-                        if let Some(i) = pick(&ask("Model", "1"), MODELS.len(), 0) {
-                            break i;
-                        }
-                    }
-                }
-            };
-            cfg.agent.model = MODELS[model_idx].0.to_owned();
+            choose_backend(flags, &mut cfg.agent)?;
+            key = agent::load_key(dir, &cfg.agent);
+            let env_key = std::env::var("BLUESTREAM_API_KEY").ok();
             let new_key = match flags.get("api-key").map(str::to_owned) {
                 Some(k) => Some(k),
-                None => match (&key, std::env::var("ANTHROPIC_API_KEY").ok()) {
+                None if !agent::key_required(&cfg.agent) && key.is_none() => {
+                    println!("This endpoint runs locally — no API key needed.");
+                    None
+                }
+                None => match (&key, env_key) {
                     (Some(k), _)
                         if flags.yes()
                             || confirm(
@@ -441,28 +427,45 @@ fn setup_helper(flags: &Flags, dir: &Path, mut cfg: Config) -> Result<(), String
                     }
                     (_, Some(env))
                         if flags.yes()
-                            || confirm("Use ANTHROPIC_API_KEY from your environment?", true) =>
+                            || confirm("Use BLUESTREAM_API_KEY from your environment?", true) =>
                     {
                         Some(env)
                     }
                     _ if flags.yes() => None,
                     _ => {
-                        println!("Paste your Anthropic API key (console.anthropic.com → API keys). It is not shown while you type.");
+                        let hint = agent::PRESETS
+                            .iter()
+                            .find(|p| {
+                                p.provider == cfg.agent.provider
+                                    && (p.base_url.is_empty()
+                                        || agent::base_url(&cfg.agent) == p.base_url)
+                            })
+                            .map(|p| p.key_url)
+                            .filter(|u| !u.is_empty())
+                            .map(|u| format!(" ({u})"))
+                            .unwrap_or_default();
+                        println!("Paste your API key{hint}. It is not shown while you type.");
                         Some(ask_secret("API key"))
                     }
                 },
             };
             if let Some(k) = new_key.filter(|k| !k.is_empty()) {
+                if cfg.agent.model.is_empty() {
+                    pick_model(flags, &mut cfg.agent, &k)?;
+                }
                 print!("Checking the key with {}… ", cfg.agent.model);
                 let _ = std::io::stdout().flush();
-                agent::verify(&cfg.agent.api_base, &k, &cfg.agent.model)?;
+                agent::verify(&cfg.agent, &k)?;
                 println!("\x1b[32mOK\x1b[0m");
-                agent::save_key(dir, &k)?;
+                agent::save_key(dir, &cfg.agent, &k)?;
                 key = Some(k);
+            } else if cfg.agent.model.is_empty() {
+                pick_model(flags, &mut cfg.agent, key.as_deref().unwrap_or(""))?;
             }
-            cfg.agent.enabled = key.is_some();
-            if key.is_none() {
-                println!("No API key yet — the agent stays off. Add one later with `bluestream setup` or the profile form.");
+            let usable = key.is_some() || !agent::key_required(&cfg.agent);
+            cfg.agent.enabled = usable && !cfg.agent.model.is_empty();
+            if !usable {
+                println!("No API key yet — the agent stays off. Add one later with `bluestream-cli setup` or `bluestream-cli profile`.");
             }
         }
         1 => {
@@ -470,10 +473,6 @@ fn setup_helper(flags: &Flags, dir: &Path, mut cfg: Config) -> Result<(), String
             crate::agents::setup_all()
                 .iter()
                 .for_each(|l| println!("  {l}"));
-            match crate::agents::install_interviewee_skill() {
-                Ok(p) => println!("  ✓ interviewee skill installed at {}", p.display()),
-                Err(e) => println!("  ✗ interviewee skill: {e}"),
-            }
             println!("  Start answering with:  claude \"/bluestream-interviewee\"");
         }
         _ => cfg.agent.enabled = false,
@@ -537,8 +536,128 @@ fn setup_helper(flags: &Flags, dir: &Path, mut cfg: Config) -> Result<(), String
         }
     );
     println!("  Knowledge:     {}", kb::summary(&profile, chars));
-    println!("  Edit later:    bluestream-cli profile   (opens the form)   ·   bluestream-cli setup");
+    println!(
+        "  Edit later:    bluestream-cli profile   (opens the form)   ·   bluestream-cli setup"
+    );
     println!("\nNext: run the installer on the main computer and choose \"Main computer\".");
+    Ok(())
+}
+
+/// Provider, endpoint and (preset or flag) model — from flags or a menu.
+fn choose_backend(flags: &Flags, s: &mut agent::AgentSettings) -> Result<(), String> {
+    use agent::{Provider, PRESETS};
+    let preset = match flags.get("provider") {
+        Some(p) => agent::preset_for(p).ok_or(format!("unknown provider {p}: use anthropic, gemini, openai, qwen, openrouter, groq, deepseek, ollama, or openai with --base-url"))?,
+        None if flags.yes() => *PRESETS
+            .iter()
+            .find(|x| x.provider == s.provider)
+            .expect("preset"),
+        None => {
+            println!("Which AI should answer for you?");
+            PRESETS
+                .iter()
+                .enumerate()
+                .for_each(|(i, p)| println!("  {}) {}", i + 1, p.name));
+            let current = PRESETS
+                .iter()
+                .position(|p| {
+                    p.provider == s.provider
+                        && (p.base_url.is_empty() || p.base_url == agent::base_url(s))
+                })
+                .unwrap_or(0);
+            loop {
+                if let Some(i) = pick(
+                    &ask("Provider", &(current + 1).to_string()),
+                    PRESETS.len(),
+                    current,
+                ) {
+                    break PRESETS[i];
+                }
+            }
+        }
+    };
+    let same = s.provider == preset.provider
+        && (preset.base_url.is_empty() || preset.base_url == agent::base_url(s));
+    s.provider = preset.provider;
+    s.base_url = match flags.get("base-url") {
+        Some(b) => b.trim_end_matches('/').to_owned(),
+        None if preset.provider == Provider::Openai && preset.base_url.is_empty() => {
+            let cur = if same {
+                s.base_url.clone()
+            } else {
+                String::new()
+            };
+            let b = ask(
+                "Endpoint URL (OpenAI-compatible, ending in /v1 usually)",
+                &cur,
+            );
+            if !(b.starts_with("http://") || b.starts_with("https://")) {
+                return Err("the endpoint must start with http:// or https://".into());
+            }
+            b.trim_end_matches('/').to_owned()
+        }
+        None => preset.base_url.to_owned(),
+    };
+    s.model = match flags.get("model") {
+        Some(m) => m.to_owned(),
+        None if same
+            && !s.model.is_empty()
+            && (flags.yes() || confirm(&format!("Keep the model {}?", s.model), true)) =>
+        {
+            s.model.clone()
+        }
+        None if flags.yes() || !preset.model.is_empty() => preset.model.to_owned(),
+        None => String::new(),
+    };
+    if !preset.model.is_empty()
+        && flags.get("model").is_none()
+        && !flags.yes()
+        && s.model == preset.model
+    {
+        let m = ask(
+            "Model (Enter for the suggested one, or type any model id)",
+            &s.model,
+        );
+        s.model = m;
+    }
+    Ok(())
+}
+
+/// Ask for a model, offering the list the key can use.
+fn pick_model(flags: &Flags, s: &mut agent::AgentSettings, key: &str) -> Result<(), String> {
+    if let Some(m) = flags.get("model") {
+        s.model = m.to_owned();
+        return Ok(());
+    }
+    if flags.yes() {
+        return Err("choose a model with --model".into());
+    }
+    let models = agent::list_models(s, key).unwrap_or_default();
+    if models.is_empty() {
+        s.model = ask("Model id (as your provider names it)", "");
+    } else {
+        let shown: Vec<&String> = models.iter().take(40).collect();
+        println!(
+            "Models available to you{}:",
+            if models.len() > shown.len() {
+                format!(" (first {} of {})", shown.len(), models.len())
+            } else {
+                String::new()
+            }
+        );
+        shown
+            .iter()
+            .enumerate()
+            .for_each(|(i, m)| println!("  {:>2}) {m}", i + 1));
+        let a = ask("Number or model id", "1");
+        s.model = match pick(&a, shown.len(), 0) {
+            Some(i) => shown[i].clone(),
+            None => a,
+        };
+    }
+    if s.model.trim().is_empty() {
+        return Err("no model chosen".into());
+    }
     Ok(())
 }
 

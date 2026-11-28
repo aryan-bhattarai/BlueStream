@@ -4,7 +4,21 @@ A private text bridge between two computers on the same network, for people and 
 Select text on one machine and it shows up on the other. The other side (a person or an AI
 agent) can answer, and the answer **streams back live**, including onto a **phone teleprompter**.
 
+The helper computer can run a built-in **answering agent** that replies in your voice. It works
+with **any AI provider**: Claude, Gemini, OpenAI, Qwen, OpenRouter, Groq, DeepSeek, local Ollama,
+or any OpenAI-compatible endpoint, using whatever model you choose.
+
 Design and rationale: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+**Contents:** [Quick start](#quick-start-two-computers-one-command-each) ·
+[Setup wizard](#the-setup-wizard) · [Answering agent](#the-answering-agent) ·
+[AI providers & models](#ai-providers-and-models) · [Your profile](#your-profile-the-knowledge-base) ·
+[Using it](#using-it-day-to-day) · [Teleprompter](#phone-teleprompter) ·
+[Command reference](#command-reference) · [Agents / MCP](#agents-mcp-and-the-local-api) ·
+[Network](#network-ports-and-security) · [Files](#where-things-are-stored) ·
+[Troubleshooting](#troubleshooting) · [Uninstall](#uninstall) · [Build](#build-and-test)
+
+---
 
 ## Quick start: two computers, one command each
 
@@ -27,77 +41,179 @@ powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 ```
 
 The installer:
-1. Installs Rust if it's missing (on Windows, also the C++ build tools; on Linux, a C compiler).
-2. Builds and installs bluestream.
-3. Sets it to start automatically (a systemd user service on Linux, sign-in startup on Windows).
-4. Starts the **setup wizard** (`bluestream-cli setup`; run it again any time).
+1. Installs what's missing: Rust, plus the C++ build tools on Windows or a C compiler on Linux.
+   It asks first.
+2. Builds and installs bluestream:
+   - Windows: into `%LOCALAPPDATA%\Programs\bluestream`, with a Start-menu entry.
+   - Linux/macOS: into `~/.local/bin`.
+3. Sets it to start automatically:
+   - Windows: at sign-in.
+   - Linux: as a systemd user service, kept running after logout where allowed.
+4. Starts the **setup wizard** (`bluestream-cli setup`). You can run it again any time.
 
-**On the helper, the wizard:**
-- shows this computer's address and **pairing code**;
-- sets up the agent: paste an **Anthropic API key** (console.anthropic.com → API keys; it's
-  checked, then stored only on this computer) and pick a model, or choose Claude Code / another
-  MCP agent instead;
-- fills in your **profile**, the agent's knowledge base: a form in your browser, or questions in
-  the terminal over SSH. It covers name, role, experience, skills, work history, education,
-  projects, stories, salary/notice, how you talk, and things to never mention, plus your
-  **CV** (PDF, .txt or .md; PDFs are read by Claude).
+Installer options:
 
-**On the main computer, the wizard:**
-- finds the helper on the network and checks its pairing code;
-- turns on the phone teleprompter and prints a **QR code**. Scan it once; the link never changes.
+| Linux / macOS (`scripts/install.sh …`) | Windows (`scripts\install.ps1 …`) | Meaning |
+|---|---|---|
+| `--role helper` / `--role main` | `-Role helper` / `-Role main` | answer the wizard's first question |
+| `--yes` | `-Yes` | don't ask before installing prerequisites |
+| `--no-setup` | `-NoSetup` | install only; run `bluestream-cli setup` later |
+| `--no-service` | `-NoAutostart` | don't start automatically |
+| `--uninstall` | `-Uninstall [-Purge]` | remove (`-Purge` also deletes your data) |
+| any other `--flag value` | | passed on to `bluestream-cli setup` |
+| `BLUESTREAM_BIN=dir scripts/install.sh` | `-From dir` | use prebuilt binaries instead of building |
 
-**Using it:** on the main computer, select the interviewer's question anywhere (or turn on select
-mode) and press **Ctrl+Alt+C**. The helper's agent answers in your voice and the answer streams
-onto your phone word by word.
-
-- Edit your profile later: `bluestream-cli profile` (opens the form).
-- Agent status / on / off: `bluestream-cli agent [on|off]`.
-
-### The answering agent
-
-The built-in agent (helper computer) calls the Claude API directly:
-- **Model:** `claude-opus-5-5` by default; Sonnet 5.5 or Haiku 5.5 can be chosen for speed.
-- **Persona:** answers as you, in first person: short (1–3 sentences), casual and human, with
-  no extra words, labels or formatting.
-- **Facts:** comes only from your knowledge base, and never invents employers, dates or numbers.
-  If something isn't covered, it says so the way a person would.
-- **Non-questions:** inputs that aren't something you'd respond to (noise, fragments) are skipped
-  silently.
-- **Context:** the last few exchanges go along with each question, so follow-ups make sense.
-- **Your data:** your profile and CV are sent to Claude with each question, with prompt caching
-  for speed and cost.
-
-To change how it answers, write your own instructions in `agent-instructions.md` in the data
-folder (the default is used while it's absent). Knowledge files live in the data folder's
-`knowledge/` subfolder; any extra `.md` or `.txt` you put there is used too.
-
-**No API key? Use an MCP agent instead.** Choose "Claude Code or another MCP agent" in the
-wizard. It registers bluestream's MCP server and installs the `bluestream-interviewee` skill.
-Then run `claude "/bluestream-interviewee"` on the helper: the agent loads your persona and
-knowledge base with the `bluestream_persona` tool and streams its answers with
-`bluestream_stream`. Any MCP client can do the same.
+When the wizard is done, using it is simple. On the main computer, select the interviewer's
+question anywhere and press **Ctrl+Alt+C**, or turn on select mode. The helper answers in your
+voice, and the answer streams onto your phone word by word.
 
 > **Use it responsibly.** Many employers don't allow AI assistance during interviews. Check the
 > rules, or use it for mock interviews and practice.
 
-### Manual pairing (no wizard)
+## The setup wizard
 
-- Computer **B** keeps "Wait for the other computer". Its code is in Settings → Connection, or
-  run `bluestream-cli pair`.
-- On **A**, Settings → Connection → **Connect to the other computer**: pick B from the list, enter
-  the code, then **Apply & restart**.
-- Headless: `bluestream --headless --mode connect --address <B's IP> --code <code>`.
-- The first time, Windows asks whether bluestream may use the network: allow it on **private**
-  networks.
+`bluestream-cli setup` works in any terminal, including over SSH. It asks four things:
 
-## What the two programs are
+1. **Which computer is this?** Main or helper.
+2. **Connection:**
+   - On the **helper**, it shows this computer's address and **pairing code**, then waits.
+   - On the **main** computer, it finds the helper on the network, asks for the code and
+     checks it.
+3. **Agent** (helper only):
+   - **Built-in agent:** choose a provider, paste its API key, then pick a model.
+     - The key is checked, then stored only on this computer.
+     - For the model, take the suggested one, type any model id, or pick from the list your key
+       can use.
+   - **Claude Code or another MCP agent:** no API key here; you run the agent yourself (see
+     [Agents](#agents-mcp-and-the-local-api)).
+   - **Skip** for now.
+4. **Profile** (helper only): open the form in a browser, answer questions in the terminal, or
+   skip.
 
-- **`bluestream`** is the app itself. On Windows it's the tray icon and panel; on Linux/macOS it's
-  the background service (`--headless`). It keeps the connection and your message history.
-- **`bluestream-cli`** is a command for terminals, scripts and AI agents. It talks to the
-  running app: `bluestream-cli send "hi"`, `inbox`, `reply`, `stream`, `mcp`…
+On the **main computer** it also turns on the phone teleprompter and prints a **QR code**. Scan
+it once; the link never changes.
 
-## Using it (Windows)
+Every question can be answered with a flag instead, for scripted or unattended setups:
+
+| Flag | Values |
+|---|---|
+| `--role` | `main` · `helper` |
+| `--name` | this computer's display name |
+| `--peer` | (main) the helper's address, e.g. `192.168.1.20` or `192.168.1.20:47801` |
+| `--code` | the pairing code, e.g. `ABCD-EFGH` |
+| `--agent` | (helper) `api` · `mcp` · `skip` |
+| `--provider` | `anthropic` · `gemini` · `openai` · `qwen` · `openrouter` · `groq` · `deepseek` · `ollama` |
+| `--base-url` | endpoint for an OpenAI-compatible provider, e.g. `https://my-server/v1` |
+| `--api-key` | the provider's API key |
+| `--model` | any model id the provider offers |
+| `--profile` | `browser` · `terminal` · `skip` |
+| `--prompter` | `on` · `off` |
+| `--select-mode` | (main) turn select mode on |
+| `--yes` | accept every default, ask nothing |
+
+Examples:
+
+```sh
+# Helper using Gemini, no questions asked
+bluestream-cli setup --role helper --agent api --provider gemini \
+  --api-key "$GEMINI_API_KEY" --model gemini-3.1-flash-lite --profile browser --yes
+
+# Helper using Qwen
+bluestream-cli setup --role helper --provider qwen --api-key "$DASHSCOPE_API_KEY" --model qwen-plus
+
+# Helper using a local Ollama model (no key)
+bluestream-cli setup --role helper --provider ollama --model llama3.3
+
+# Main computer
+bluestream-cli setup --role main --peer 192.168.1.20 --code ABCD-EFGH --yes
+```
+
+## The answering agent
+
+The built-in agent runs on the helper computer. Every question that arrives is answered **in
+your voice**, and the answer streams back to the main computer as it is being written.
+
+How it answers:
+- **Style:** short (usually 1–3 sentences), casual and human, in first person. No labels,
+  markdown, emojis or AI-speak.
+- **Questions about you** (background, jobs, projects, stories, salary, notice period…): every fact
+  comes from your knowledge base. It never invents employers, titles, dates, numbers or
+  experiences. If something isn't covered, it answers honestly, the way a person would.
+- **Factual or technical questions** ("What's the difference between TCP and UDP?", "Time
+  complexity of binary search?", "What's 17 × 23?"):
+  - It answers them correctly from the model's own knowledge, like a sharp candidate speaking.
+  - Your profile is not forced into the answer.
+  - If it isn't sure, it says so briefly instead of making things up.
+- **Mixed questions** ("How did you use Kafka at your last job?"): the technology is explained
+  correctly, but what *you* did comes only from your profile.
+- **Things to never claim:** anything listed under *Do NOT mention* in your profile is respected.
+- **Non-questions:** noise and fragments ("uh so yeah") are skipped silently.
+- **Follow-ups:** the last few exchanges go along with each question, so follow-ups make sense.
+- **Errors:** if a call fails, a ⚠ notification is sent to the main computer explaining why.
+  Overloads and rate limits are retried automatically first.
+
+Turn it on or off: `bluestream-cli agent on` / `bluestream-cli agent off` (or the Agent tab on
+Windows).
+
+To change how it answers, write your own instructions in `agent-instructions.md` in the
+[data folder](#where-things-are-stored). The built-in default is used while that file is absent.
+
+## AI providers and models
+
+Choose the provider in the wizard, the profile form (`bluestream-cli profile`), or with
+`--provider`. Any model the provider offers works. In the form, click **List models** to see the
+ones your key can use.
+
+| Provider | `--provider` | Get a key | Suggested model (or any other) | Reads PDF CVs |
+|---|---|---|---|---|
+| Anthropic Claude | `anthropic` | console.anthropic.com → API keys | `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5` | ✅ |
+| Google Gemini | `gemini` | aistudio.google.com → Get API key | `gemini-3.1-flash-lite` (fast), or another Gemini model | ✅ |
+| OpenAI | `openai` | platform.openai.com → API keys | any chat model | use .txt/.md |
+| Qwen (Alibaba Cloud Model Studio) | `qwen` | Model Studio → API keys | `qwen-plus`, `qwen-max`, `qwen-turbo`… | use .txt/.md |
+| OpenRouter | `openrouter` | openrouter.ai → Keys | any listed, e.g. `qwen/…`, `meta-llama/…` | use .txt/.md |
+| Groq | `groq` | console.groq.com → API keys | any listed | use .txt/.md |
+| DeepSeek | `deepseek` | platform.deepseek.com → API keys | `deepseek-chat` | use .txt/.md |
+| Ollama (local, free) | `ollama` | no key needed | whatever you've pulled (`ollama pull llama3.3`) | use .txt/.md |
+| Any OpenAI-compatible server | `openai --base-url URL` | depends | depends (LM Studio, vLLM, Together, Mistral…) | use .txt/.md |
+
+Notes:
+- **Speed matters in a live interview.** Fast models (Gemini Flash-Lite, Claude Haiku, Groq)
+  start answering in about a second. Choose the **Answer speed** "Fastest" setting (`effort`
+  low) for live use.
+- **Keys are stored per provider.** Switching providers doesn't lose the other keys. Keys can
+  also come from environment variables: `BLUESTREAM_API_KEY` (any provider),
+  `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` / `GOOGLE_API_KEY`, or `OPENAI_API_KEY`.
+- **Privacy:** your profile and CV are sent to the provider you choose with each question.
+  Anthropic answers use prompt caching for speed and cost.
+- **Switch later:** run `bluestream-cli profile` (form) or `bluestream-cli setup` again. The
+  running app picks up the change for the next question.
+
+## Your profile (the knowledge base)
+
+Open it with `bluestream-cli profile`, or the "Edit profile…" button in the Agent tab on Windows.
+It opens a form on `http://127.0.0.1:47800/kb?k=…` that works only from this computer. You can
+also answer the questions in the terminal: `bluestream-cli setup` → profile → terminal.
+
+The form has:
+- **The AI that answers for you:** provider, endpoint, API key, model, speed, and on/off.
+- **About you:** name, current role, years of experience, location, the role you're
+  interviewing for.
+- **Your experience:** skills, work history (company, title, dates, what you did and numbers),
+  education, projects, achievements and stories.
+- **Logistics:** salary expectations, notice period, availability.
+- **How you come across:** about you, how you talk, and things the agent must **never** mention
+  or claim.
+- **CV:** upload a PDF, .txt or .md, or paste the text.
+  - PDFs are read by Claude or Gemini; with other providers, save your CV as text.
+  - Word files: export them as PDF first.
+
+The more concrete detail you give (companies, dates, numbers, stories), the better the answers.
+Any extra `.md` or `.txt` file you drop into the data folder's `knowledge/` subfolder is used
+too, for example notes about the company you're interviewing with.
+
+## Using it day to day
+
+### Windows app
 
 The tray icon's colour shows the connection:
 
@@ -114,7 +230,7 @@ The tray icon's colour shows the connection:
 |---|---|
 | **Receive** | Incoming text. Click a message to copy it; the sender then sees it as *seen*. **↩ Reply** answers it, and the reply is linked to that message. |
 | **Send** | Type or paste text, then **Send** (or Ctrl+Enter). **Send clipboard** sends what you copied. Click a sent message to copy it again. |
-| **Agent** | One-click setup for Claude Code / any MCP client, the API token, and agent activity. |
+| **Agent** | The answering agent (on/off, provider, model, profile), one-click setup for Claude Code / MCP clients, the API token, and agent activity. |
 | **Docs** | How everything works, built into the app. |
 | **Settings** | Connection and pairing, teleprompter and QR code, toggles, start with Windows, quit. |
 
@@ -142,87 +258,194 @@ The tray icon's colour shows the connection:
 | **Ctrl+Alt+T** | phone teleprompter sharing on/off |
 | **Ctrl+Alt+R** | reconnect |
 
-Each toggle pops up a notification saying ON or OFF. To change a shortcut, edit `"hotkeys"` in
-`%APPDATA%\bluestream\config.json` (e.g. `"select_mode": "Ctrl+Shift+F9"`; empty string disables it),
-then restart. The same toggles are in the tray icon's right-click menu.
+Each toggle pops up a notification saying ON or OFF. The same toggles are in the tray icon's
+right-click menu.
+
+To change a shortcut, edit `"hotkeys"` in `config.json` in the data folder, for example
+`"select_mode": "Ctrl+Shift+F9"`. An empty string disables it. Then restart.
+
+### Linux / macOS
+
+There's no desktop window on Linux/macOS yet. The app runs as a background service; use
+`bluestream-cli` and the teleprompter page.
+
+```sh
+systemctl --user status bluestream        # is it running?
+systemctl --user restart bluestream
+journalctl --user -u bluestream -f        # service output
+bluestream --headless                      # run in the foreground instead (prints address + pairing code)
+bluestream --headless --mode connect --address 192.168.1.20 --code ABCD-EFGH
+```
+
+Other `bluestream --headless` flags: `--name`, `--port`, `--prompter on|off`, `--prompter-port`,
+`--api-port`.
 
 ## Phone teleprompter
 
-Every bluestream computer can serve a teleprompter page on port **47802**. Settings → Teleprompter
-shows its link and QR code; `bluestream-cli prompter` prints the link.
+Every bluestream computer can serve a teleprompter page on port **47802**.
+- **Get the link:** `bluestream-cli prompter` prints it, and Windows Settings → Teleprompter
+  shows it with a QR code.
+- **What it shows:** everything the other computer sends, large and **word by word while it is
+  being written**. What this computer sent is hidden, or shown small with **Hide mine** off.
+- **Phone controls** (tap the screen to show them):
+  - A−/A+ text size;
+  - **Follow:** keep the newest text in view;
+  - **▶ Scroll:** steady scrolling, with adjustable speed;
+  - **Mirror:** for prompter glass;
+  - **Hide mine**, Clear, and full screen.
 
-- The page shows everything the other computer sends, large, **word by word while it is being
-  written**. What this computer sent is hidden (or shown small with **Hide mine** off).
-- **Phone controls** (tap the screen to show them): A−/A+ text size, **Follow** (keep the newest
-  text in view), **▶ Scroll** (steady scrolling with adjustable speed), **Mirror** (for prompter
-  glass), **Hide mine**, Clear, full screen. The screen stays awake.
-- **Scan once.** The link never changes (it survives app restarts). The page keeps its connection
-  alive with heartbeats and reconnects by itself when the phone wakes or the network blips,
-  catching up on anything it missed. The dot in the top-right corner is green while live.
-- The link contains a secret key. Anyone on your network who has it can read the conversation,
-  so turn sharing off (**Ctrl+Alt+T**) when you don't need it.
+  The screen stays awake.
+- **Scan once.** The link never changes, even across restarts.
+  - The page reconnects by itself when the phone wakes or the network blips, and catches up on
+    anything it missed.
+  - The dot in the top-right corner is green while it's live.
+- **Keep the link private.** It contains a secret key: anyone on your network who has it can read
+  the conversation. Turn sharing off (**Ctrl+Alt+T**) when you don't need it.
 
-**Streaming a reply** from the other computer, so it appears live on the teleprompter:
+## Command reference
+
+`bluestream-cli` talks to the running app on the same computer.
+
+| Command | What it does |
+|---|---|
+| `bluestream-cli setup [flags]` | first-run wizard: pairing, agent, profile ([flags](#the-setup-wizard)) |
+| `bluestream-cli profile` | open the profile / AI provider form in the browser |
+| `bluestream-cli agent` | answering agent status: on/off, provider, endpoint, model, key (masked), knowledge |
+| `bluestream-cli agent on` · `off` | switch the answering agent on or off |
+| `bluestream-cli status` | connection, peer, unread/queued counts, pairing code, teleprompter link (JSON) |
+| `bluestream-cli pair` | this computer's address and pairing code |
+| `bluestream-cli discover` | bluestream computers found on the network |
+| `bluestream-cli prompter` | the teleprompter link to open on a phone |
+| `bluestream-cli send <text>` | send text; `bluestream-cli send -` reads stdin |
+| `bluestream-cli reply <id> <text>` | reply to a message (`-` reads stdin) |
+| `bluestream-cli inbox [--all]` | unread incoming messages (or all) |
+| `bluestream-cli read <id>` · `done <id>` | mark a message read · processed |
+| `bluestream-cli wait [--reply-to ID] [--timeout SECS]` | block until something (or a reply to ID) arrives |
+| `bluestream-cli stream [--reply-to ID]` | stream stdin live to the other side, e.g. `cmd \| bluestream-cli stream --reply-to ID` |
+| `bluestream-cli mcp` | run as an MCP server on stdio (for AI agents) |
+| `bluestream-cli setup-agent` | install the agent skills and register the MCP server with Claude Code |
+| `bluestream-cli skill` | print the agent skill (for other agent frameworks) |
+
+`bluestream` (the app itself):
+
+| Command | What it does |
+|---|---|
+| `bluestream` | Windows: tray icon + panel (Ctrl+Alt+B) |
+| `bluestream --background` | Windows: start in the tray without opening the panel |
+| `bluestream --headless [flags]` | background service, no window (Linux/macOS default) |
+
+Example: ask a question from the main computer and wait for the helper's answer.
 
 ```sh
-bluestream-cli inbox                                  # find the request's id
-some-command | bluestream-cli stream --reply-to <id>  # e.g. claude -p "…" | bluestream-cli stream --reply-to <id>
+id=$(bluestream-cli send "What's the difference between a process and a thread?" | sed -n 's/^\[\([^]]*\)\].*/\1/p')
+bluestream-cli wait --reply-to "$id" --timeout 30
 ```
 
-Agents do the same with the `bluestream_stream` MCP tool.
+## Agents, MCP and the local API
 
-## Agents
-
-Agents talk to the running app on the same computer through the MCP server or the local API.
+Instead of the built-in agent, any AI agent can answer. It can also use bluestream for its own
+work.
 
 ```sh
-bluestream-cli setup-agent     # installs the skill + registers the MCP server with Claude Code
+bluestream-cli setup-agent     # installs the skills + registers the MCP server with Claude Code
+claude "/bluestream-interviewee"   # on the helper: answer incoming questions in your persona
 ```
 
-The MCP tools are `bluestream_status`, `bluestream_list_messages`, `bluestream_send`,
-`bluestream_reply`, `bluestream_mark`, `bluestream_wait_for_message`, `bluestream_conversation`,
-`bluestream_stream` and `bluestream_persona`. The skill is [`skills/bluestream/SKILL.md`](skills/bluestream/SKILL.md),
-and `bluestream-cli skill` prints it.
+- **MCP tools:** `bluestream_status`, `bluestream_list_messages`, `bluestream_send`,
+  `bluestream_reply`, `bluestream_mark`, `bluestream_wait_for_message`, `bluestream_conversation`,
+  `bluestream_stream` (live answers) and `bluestream_persona` (your answering instructions and
+  knowledge base).
+- **Other MCP clients:** run `bluestream-cli mcp` as a stdio server.
+- **Skills:**
+  - [`skills/bluestream/SKILL.md`](skills/bluestream/SKILL.md): the general loop;
+  - [`skills/bluestream-interviewee/SKILL.md`](skills/bluestream-interviewee/SKILL.md): interview
+    mode.
 
-Scripts can use the CLI or the HTTP API on `127.0.0.1:47800`. Every request needs
-`Authorization: Bearer <token from the data folder's api-token file>`.
+Scripts can use the HTTP API on `127.0.0.1:47800`, which only accepts connections from this
+computer. Every request needs `Authorization: Bearer <token>`, where the token is in the data
+folder's `api-token` file.
 
-```sh
-bluestream-cli send "hello"            # or: echo text | bluestream-cli send -
-bluestream-cli inbox                   # unread incoming
-bluestream-cli reply <id> "answer"
-bluestream-cli wait --timeout 60       # block until something arrives
-bluestream-cli discover                # bluestream computers on the network
-```
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/v1/status` | link, peer, counts, pairing code, teleprompter link |
+| GET | `/v1/messages?unread&direction&in_reply_to&limit` | list messages |
+| POST | `/v1/messages` `{content}` · `/v1/messages/{id}/reply` `{content}` | send · reply |
+| POST | `/v1/messages/{id}/read` · `/processed` | receipts |
+| GET | `/v1/wait?timeout_ms&in_reply_to` | long-poll for incoming |
+| POST | `/v1/streams` `{reply_to?}` → `/v1/streams/{id}/append` `{text}` → `/finish` | live streaming |
+| GET/POST | `/v1/agent` `{enabled, provider, base_url, model, effort, api_key}` | agent settings |
+| POST | `/v1/agent/models` `{provider, base_url?, api_key?}` | models a key can use |
+| GET/POST | `/v1/kb` `{profile, cv}` · POST `/v1/kb/cv?name=cv.pdf` (raw file) | knowledge base |
+| GET | `/v1/kb/context` | instructions + knowledge base (for external agents) |
 
-## Linux / macOS
-
-```sh
-./bluestream --headless                                   # wait for the other computer (prints address + pairing code)
-./bluestream --headless --mode connect --address 192.168.1.20 --code ABCD-EFGH
-./bluestream-cli inbox
-```
-
-Other flags: `--name`, `--port`, `--prompter on|off`, `--prompter-port`, `--api-port`.
-Settings persist in `~/.config/bluestream/config.json`. The log records only message ids and
-sizes, never content. There's no desktop window on Linux/macOS yet; use the CLI and the
-teleprompter page.
-
-## Network & security
+## Network, ports and security
 
 | Port | What | Reachable from |
 |---|---|---|
 | 47801/tcp | connection between the two computers (WebSocket) | local network, needs the pairing code |
 | 47802/tcp | teleprompter page | local network, needs the viewer key in the link |
 | 47803/udp | discovery broadcasts (name + port only, no secrets) | local network |
-| 47800/tcp | agent/CLI API | this computer only, needs the API token |
+| 47800/tcp | agent/CLI API and profile form | this computer only, needs the API token |
 
-Traffic stays on your local network but is **not encrypted**. Use bluestream on networks you trust.
+Allowing it through firewalls:
+- **Windows:** the first time, Windows asks whether bluestream may use the network. Allow it on
+  **private** networks.
+- **Fedora/firewalld:**
+  ```sh
+  sudo firewall-cmd --permanent --add-port=47801-47802/tcp --add-port=47803/udp && sudo firewall-cmd --reload
+  ```
+- **Ubuntu/ufw:**
+  ```sh
+  sudo ufw allow 47801:47802/tcp && sudo ufw allow 47803/udp
+  ```
 
-## Build & test
+Traffic stays on your local network but is **not encrypted** yet. Use bluestream on networks
+you trust. API keys are stored only on the helper computer, in a file readable only by you, and
+are never shown in full.
+
+## Where things are stored
+
+The data folder is `%APPDATA%\bluestream` on Windows and `~/.config/bluestream` on
+Linux/macOS.
+
+| File | Contents |
+|---|---|
+| `config.json` | settings: connection, pairing code, hotkeys, teleprompter, agent provider/model |
+| `api-keys.json` | AI provider keys (per provider; user-only permissions) |
+| `api-token` | token for the local API |
+| `knowledge/` | your profile (`profile.json`, `profile.md`), CV (`cv.md`), and any extra notes |
+| `agent-instructions.md` | optional: your own answering instructions |
+| `history.json` | message history |
+| `bluestream.log` | log (message ids and sizes only, never content) |
+
+## Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| The main computer can't find the helper | Same Wi-Fi? Firewall ports open (above)? Use `--peer <helper IP>` instead of discovery. Check the helper with `bluestream-cli pair`. |
+| "wrong pairing code" | Run `bluestream-cli pair` on the helper and use that code. |
+| ⚠ *no API key for … on the helper computer* | On the helper, run `bluestream-cli profile` or `bluestream-cli setup` and enter the key. |
+| ⚠ *the API key was rejected* | Wrong or revoked key, or a key for a different provider. Create a new key. |
+| ⚠ *model … isn't available* / *not found* | Wrong model id: click **List models** in the form, or check the provider's model list. |
+| ⚠ *rate limited* / *API error 503* | The provider is busy (retried automatically). Try again, or choose a lighter or faster model. |
+| Answers are slow | Choose a faster model (e.g. `gemini-3.1-flash-lite`, `claude-haiku-5-5`, a Groq model) and **Fastest** speed. |
+| Answers invent things about you | Add more detail to your profile and list what to avoid under *Do NOT mention*. |
+| Nothing on the phone | Teleprompter on (`Ctrl+Alt+T`)? Phone on the same Wi-Fi? Reload the page; the dot turns green when live. |
+| `install.sh`: permission denied | Run `bash scripts/install.sh`. |
+| Linux build fails: no C compiler | `sudo dnf install gcc` (Fedora), `sudo apt install build-essential` (Ubuntu), then rerun. |
+
+## Uninstall
+
+```sh
+scripts/install.sh --uninstall                                   # Linux / macOS (keeps ~/.config/bluestream)
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Uninstall [-Purge]   # Windows
+```
+
+## Build and test
 
 ```sh
 cargo test --workspace                      # unit, property and end-to-end tests
+cargo clippy --workspace --all-targets
 cargo build --release -p bluestream         # bluestream(.exe) + bluestream-cli(.exe)
 # Linux binaries from Windows (needs `pip install ziglang` + `cargo install cargo-zigbuild`):
 cargo zigbuild --release -p bluestream --target x86_64-unknown-linux-gnu.2.35
@@ -232,4 +455,4 @@ cargo zigbuild --release -p bluestream --target x86_64-unknown-linux-gnu.2.35
 |---|---|
 | `crates/core` | pure functional core: protocol, lifecycle, store, engine (incl. streaming), select-mode rules |
 | `crates/transport` | WebSocket link with pairing-code auth, LAN discovery |
-| `crates/app` | service, HTTP API, MCP, CLI, teleprompter, and on Windows the tray, panel, hotkeys and select mode |
+| `crates/app` | service, HTTP API, MCP, CLI, teleprompter, answering agent (Claude / Gemini / OpenAI-compatible), and on Windows the tray, panel, hotkeys and select mode |

@@ -336,7 +336,7 @@ fn helper_agent_answers_in_persona_and_skips_noise() {
         },
     )
     .unwrap();
-    bluestream::agent::save_key(&dir, "sk-ant-test-key-1234").unwrap();
+    bluestream::agent::save_key(&dir, &Default::default(), "sk-ant-test-key-1234").unwrap();
 
     let code = "AGENT-TEST".to_owned();
     let main = start(
@@ -365,7 +365,7 @@ fn helper_agent_answers_in_persona_and_skips_noise() {
     });
     let settings = bluestream::agent::AgentSettings {
         enabled: true,
-        api_base: format!("http://127.0.0.1:{api_port}"),
+        base_url: format!("http://127.0.0.1:{api_port}"),
         ..Default::default()
     };
     bluestream::agent::start(

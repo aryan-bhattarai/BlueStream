@@ -142,6 +142,10 @@ pub fn setup_all() -> Vec<String> {
             Ok(p) => format!("✓ skill installed at {}", p.display()),
             Err(e) => format!("✗ skill: {e}"),
         },
+        match install_interviewee_skill() {
+            Ok(p) => format!("✓ interviewee skill installed at {}", p.display()),
+            Err(e) => format!("✗ interviewee skill: {e}"),
+        },
         match add_to_claude_code(&cli) {
             Ok(m) => format!("✓ {m}"),
             Err(e) => format!("✗ {e}\n  Manual setup: {}", claude_add_command(&cli)),

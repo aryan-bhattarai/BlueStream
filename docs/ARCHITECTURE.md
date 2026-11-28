@@ -171,11 +171,16 @@ The rules:
 
 On the helper computer, `agent::start` subscribes to incoming requests and answers each in turn:
 
-1. It builds a Messages API request (pure):
-   - persona instructions + the knowledge base as one cached system block (1 h TTL);
+1. It builds the request for the chosen provider (pure `agent::prepare`):
+   - **Anthropic** Messages API, **Gemini** `streamGenerateContent`, or any **OpenAI-compatible**
+     `/chat/completions` endpoint (OpenAI, Qwen, OpenRouter, Groq, DeepSeek, Ollama…);
+   - persona instructions + the knowledge base as the system prompt (cached for 1 h on Anthropic);
    - the last few Q/A pairs, then the question;
-   - `claude-opus-5-5` by default, effort `low` for speed, and `fallbacks: "default"`.
-2. It streams over raw HTTP (Rust has no official SDK).
+   - any model id the user picks; effort `low` by default for speed.
+   The instructions separate questions about the user (facts only from the knowledge base)
+   from factual/technical questions (answered correctly from the model's own knowledge).
+2. It streams over raw HTTP and parses each provider's SSE format into one event type
+   (`parse_sse_data`). Overloads and rate limits are retried before any text is shown.
 3. A pure *gate* holds back the first characters until it's clear the model didn't answer `[SKIP]`.
 4. Each text delta goes into `stream_append`, so it appears live on the main computer's
    teleprompter; `stream_finish` then delivers the reliable final reply.
@@ -200,7 +205,7 @@ scripts/          install.ps1 (Windows), install.sh (Linux/macOS)
 | Windows tray app, select mode, global hotkeys | ✅ |
 | Local API, CLI, MCP server, skill | ✅ |
 | Phone teleprompter | ✅ |
-| Answering agent (Claude API, knowledge base, setup wizard, installers) | ✅ |
+| Answering agent (Claude, Gemini, OpenAI-compatible; knowledge base, setup wizard, installers) | ✅ |
 | Encryption (TLS or Noise keyed by the pairing code) | next |
 | Desktop UI on Linux/macOS, signed installers | later |
 
