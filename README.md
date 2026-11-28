@@ -87,8 +87,9 @@ voice, and the answer streams onto your phone word by word.
      - The key is checked, then stored only on this computer.
      - For the model, take the suggested one, type any model id, or pick from the list your key
        can use.
-   - **Claude Code or another MCP agent:** no API key here; you run the agent yourself (see
-     [Agents](#agents-mcp-and-the-local-api)).
+   - **Your own agent app** (Claude Code, Antigravity, Gemini CLI, Codex, Cursor or any other MCP
+     agent): no API key here; you run the agent yourself. The wizard installs the skills and adds
+     the MCP server to each agent app it finds (see [Agents](#agents-mcp-and-the-local-api)).
    - **Skip** for now.
 4. **Profile** (helper only): open the form in a browser, answer questions in the terminal, or
    skip.
@@ -319,7 +320,7 @@ The tray icon's colour shows the connection:
 |---|---|
 | **Receive** | Incoming text. Click a message to copy it; the sender then sees it as *seen*. **↩ Reply** answers it, and the reply is linked to that message. |
 | **Send** | Type or paste text, then **Send** (or Ctrl+Enter). **Send clipboard** sends what you copied. Click a sent message to copy it again. |
-| **Agent** | The answering agent (on/off, provider, model, profile), one-click setup for Claude Code / MCP clients, the API token, and agent activity. |
+| **Agent** | The answering agent (on/off, provider, model, profile), one-click setup for agent apps (Claude Code, Antigravity, Gemini CLI, Codex, Cursor), the API token, and agent activity. |
 | **Docs** | How everything works, built into the app. |
 | **Settings** | Connection and pairing, teleprompter and QR code, toggles, start with Windows, quit. |
 
@@ -368,7 +369,8 @@ Every bluestream computer can serve a teleprompter page on port **47802**.
   being written**. What this computer sent is hidden, or shown small with **Hide mine** off.
 - **Phone controls** (tap the screen to show them):
   - A−/A+ text size;
-  - **Follow:** keep the newest text in view;
+  - **Follow:** when a new answer arrives, jump to its first line and stay there while it is
+    written, so you read from the start (scroll yourself any time; the next answer jumps again);
   - **▶ Scroll:** steady scrolling, with adjustable speed;
   - **Mirror:** for prompter glass;
   - **Hide mine**, Clear, and full screen.
@@ -490,8 +492,10 @@ bluestream-cli voice set --device "Headphones (USB Audio)"
 | Command | What it does |
 |---|---|
 | `bluestream-cli mcp` | Run as an MCP server on stdio. Point any MCP client at this command. |
-| `bluestream-cli setup-agent` | Install the `bluestream` and `bluestream-interviewee` skills into `~/.claude/skills`, and register the MCP server with Claude Code (`claude mcp add --scope user`). |
-| `bluestream-cli skill` | Print the general agent skill (Markdown), for other agent frameworks. |
+| `bluestream-cli setup-agent` | Install the `bluestream` and `bluestream-interviewee` skills and add the MCP server to every agent app found ([where](#which-agents-and-where)). |
+| `bluestream-cli setup-agent --skills-dir DIR` | The same, and also write the skills into `DIR` (for an agent not listed). |
+| `bluestream-cli mcp-config` | Print the MCP server config JSON, with the full path, for any other MCP client. |
+| `bluestream-cli skill [interviewee]` | Print a skill (Markdown). |
 
 ### The app: `bluestream`
 
@@ -548,16 +552,40 @@ Instead of the built-in agent, any AI agent can answer questions. Agents can als
 for their own work (send results to the other computer, wait for instructions…).
 
 ```sh
-bluestream-cli setup-agent           # skills + MCP server registered with Claude Code
-claude "/bluestream-interviewee"     # on the helper: answer incoming questions in your persona
-claude mcp add --scope user bluestream -- bluestream-cli mcp    # manual registration, if needed
+bluestream-cli setup-agent           # skills + MCP server for every agent app on this computer
 ```
 
-For any other MCP client, add a stdio server with the command `bluestream-cli mcp` (full path if
-it's not on PATH):
+Then restart the agent app and ask it to use the **bluestream-interviewee** skill to answer
+incoming questions in your persona (Claude Code: `claude "/bluestream-interviewee"`), or the
+**bluestream** skill for its own work. The Windows app does the same from Agent →
+**Set up agent apps**.
+
+### Which agents and where
+
+The skills are standard [Agent Skills](https://agentskills.io) folders (`<name>/SKILL.md`), so any
+agent that reads skills can use them. `setup-agent` writes them to the shared folder and to each
+agent app it finds, and adds the MCP server to that app's config. Existing settings and other
+servers are kept, and the old file is saved next to it as `*.bluestream-backup`.
+
+| Agent | Skills | MCP server |
+|---|---|---|
+| Any Agent Skills tool (Codex, Gemini CLI, Cursor, …) | `~/.agents/skills/` (always) | — |
+| Claude Code | `~/.claude/skills/` | `claude mcp add --scope user` |
+| Antigravity | `~/.gemini/config/skills/` | `~/.gemini/config/mcp_config.json` |
+| Gemini CLI | `~/.agents/skills/` | `~/.gemini/settings.json` |
+| Codex | `~/.agents/skills/` | `~/.codex/config.toml` (`[mcp_servers.bluestream]`) |
+| Cursor | `~/.agents/skills/` | `~/.cursor/mcp.json` |
+
+An agent counts as found if its folder exists (`~/.claude`, `~/.gemini`, `~/.codex`, `~/.cursor`).
+If you install one later, run `setup-agent` again. For anything else:
+
+```sh
+bluestream-cli setup-agent --skills-dir ~/.my-agent/skills   # skills into any folder
+bluestream-cli mcp-config                                    # JSON for any MCP client
+```
 
 ```json
-{ "mcpServers": { "bluestream": { "command": "bluestream-cli", "args": ["mcp"] } } }
+{ "mcpServers": { "bluestream": { "command": "/full/path/to/bluestream-cli", "args": ["mcp"] } } }
 ```
 
 ### MCP tools
@@ -744,7 +772,8 @@ What it does:
 2. **Rebuilds incrementally.** It keeps the clone's `target/` folder, so Cargo recompiles only the crates whose code or dependencies changed (a typical update takes seconds, not minutes). Only the very first build in a clone compiles everything.
 3. **Removes what is no longer needed:** build files of dependency versions that `Cargo.lock` no longer lists (for example after a library is upgraded or dropped).
 4. **Replaces the installed app only if the new build is different**, then restarts it: the systemd service on Linux, the tray app on Windows (only if it was running). If only docs changed, nothing is replaced or restarted.
-5. **Refreshes the Claude Code skills** in `~/.claude/skills/`, but only if you installed them.
+5. **Refreshes the agent skills** in `~/.agents/skills/`, `~/.claude/skills/` and
+   `~/.gemini/config/skills/`, but only where you installed them.
 
 Your settings, API keys, profile, CV and history are never touched, and new settings get their defaults automatically.
 

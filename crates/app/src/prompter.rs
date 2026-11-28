@@ -433,12 +433,32 @@ pub const PAGE: &str = r##"<!doctype html>
     empty.style.display = items.size ? "none" : "block";
   }
 
-  function followNow() {
-    if (state.follow && !state.playing) scroller.scrollTop = scroller.scrollHeight;
+  // Follow: when something new arrives, put the START of it at the top of the screen and
+  // stay there while the answer is written, so it reads from its first word. (A reply whose
+  // question is shown anchors on the question, so both stay in view.)
+  let anchored = null, setTop = -1;
+  function anchor() {
+    const shown = [...feed.children].filter((e) => e.offsetHeight > 0);
+    let el = shown[shown.length - 1];
+    const q = el && el._it.reply_to && items.get(el._it.reply_to);
+    if (q && q.offsetHeight > 0) el = q;
+    return el || null;
+  }
+  function followNow(force) {
+    if (!state.follow || state.playing) return;
+    const el = anchor();
+    if (!el) return;
+    const want = Math.max(0, el.offsetTop - 12);
+    if (el !== anchored || force) anchored = el;
+    // Same item: only finish the jump (a short new reply can't reach the top until it grows),
+    // and never if you've scrolled yourself since.
+    else if (Math.abs(scroller.scrollTop - setTop) > 2 || scroller.scrollTop >= want - 2) return;
+    scroller.scrollTop = want;
+    setTop = scroller.scrollTop;
   }
 
   function onEvent(msg) {
-    if (msg.type === "snapshot") { feed.innerHTML = ""; items.clear(); msg.items.forEach(render); }
+    if (msg.type === "snapshot") { feed.innerHTML = ""; items.clear(); anchored = null; msg.items.forEach(render); }
     else if (msg.type === "ping") return;
     else if (msg.type === "item") render(msg.item);
     else if (msg.type === "delta") {
@@ -504,11 +524,11 @@ pub const PAGE: &str = r##"<!doctype html>
 
   $("smaller").onclick = () => { state.size = Math.max(14, state.size - 4); apply(); showBar(); };
   $("bigger").onclick = () => { state.size = Math.min(120, state.size + 4); apply(); showBar(); };
-  $("follow").onclick = () => { state.follow = !state.follow; apply(); followNow(); showBar(); };
+  $("follow").onclick = () => { state.follow = !state.follow; apply(); followNow(true); showBar(); };
   $("play").onclick = () => { state.playing = !state.playing; apply(); showBar(); };
   $("slower").onclick = () => { state.speed = Math.max(5, state.speed - 5); apply(); showBar(); };
   $("faster").onclick = () => { state.speed = Math.min(400, state.speed + 5); apply(); showBar(); };
-  $("mine").onclick = () => { state.mine = !state.mine; apply(); showBar(); };
+  $("mine").onclick = () => { state.mine = !state.mine; apply(); followNow(true); showBar(); };
   $("mirror").onclick = () => { state.mirror = !state.mirror; apply(); showBar(); };
   $("clear").onclick = () => { feed.innerHTML = ""; items.clear(); empty.style.display = "block"; showBar(); };
   $("full").onclick = () => { (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen?.())?.catch?.(() => {}); };

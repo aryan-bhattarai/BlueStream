@@ -62,6 +62,8 @@ pub struct Panel {
     qr: Option<(String, Vec<bool>, usize)>,
     /// Section to scroll to once (e.g. "prompter"), requested via the API.
     scroll_to: Option<String>,
+    /// Result lines of the last "Set up agent apps".
+    agent_setup: Vec<String>,
 }
 
 /// Pure: tab from its name (used by the API's "show panel on tab").
@@ -311,6 +313,7 @@ impl Panel {
             autostart: autostart::is_enabled(),
             qr: None,
             scroll_to: None,
+            agent_setup: Vec::new(),
         }
     }
 
@@ -662,24 +665,20 @@ impl Panel {
                 });
                 ui.add_space(4.0);
                 card(ui, |ui| {
-                    section(ui, "Claude Code");
-                    ui.horizontal(|ui| {
-                        if ui.button("1. Add to Claude Code").clicked() {
-                            match agents::add_to_claude_code(&cli) {
-                                Ok(m) => self.toast(m),
-                                Err(e) => self.toast(preview(&e, 110)),
-                            }
-                        }
-                        if ui.button("2. Install skill").clicked() {
-                            match agents::install_skill() {
-                                Ok(p) => self.toast(format!("Skill installed: {}", p.display())),
-                                Err(e) => self.toast(format!("Skill not installed: {e}")),
-                            }
-                        }
-                    });
+                    section(ui, "Agent apps");
+                    hint(ui, "Installs the bluestream skills and adds the MCP server to every agent app on this computer: Claude Code, Antigravity, Gemini CLI, Codex, Cursor. The skills also go to ~/.agents/skills, which other Agent Skills tools read.");
+                    if ui.button("Set up agent apps").clicked() {
+                        let lines = agents::setup_all();
+                        let failed = lines.iter().filter(|l| l.starts_with('✗')).count();
+                        self.agent_setup = lines;
+                        self.toast(if failed == 0 { "Agent apps set up. Restart them to load bluestream.".to_owned() } else { format!("{failed} step(s) failed; see the list") });
+                    }
+                    for l in &self.agent_setup {
+                        hint(ui, l.as_str());
+                    }
                     if ui
-                        .small_button("Copy command")
-                        .on_hover_text("The same thing as step 1, to run yourself")
+                        .small_button("Copy Claude Code command")
+                        .on_hover_text("Adds the MCP server to Claude Code, to run yourself")
                         .clicked()
                     {
                         self.copy(&agents::claude_add_command(&cli), "Command");
@@ -767,7 +766,7 @@ impl Panel {
             });
             doc(ui, "Teleprompter on your phone", false, &|ui| {
                 text(ui, "Settings → Teleprompter shows a QR code. Scan it with your phone (same Wi-Fi) to open a full-screen prompter that shows replies word by word while they are being written.");
-                text(ui, "On the phone: A−/A+ text size, Follow keeps the newest text in view, ▶ Scroll scrolls at a steady speed, Mirror flips for prompter glass, Hide mine hides what this computer sent. Tap the screen to show the controls. The page reconnects by itself after the phone sleeps — scan the QR code once.");
+                text(ui, "On the phone: A−/A+ text size, Follow jumps to the first line of each new answer and stays there while it is written, ▶ Scroll scrolls at a steady speed, Mirror flips for prompter glass, Hide mine hides what this computer sent. Tap the screen to show the controls. The page reconnects by itself after the phone sleeps — scan the QR code once.");
                 text(ui, "Replies stream live when the other side uses `bluestream-cli stream` or an agent's bluestream_stream tool, e.g.:");
                 code(ui, "some-command | bluestream-cli stream --reply-to <id>");
                 hint(ui, "The link contains a secret key; anyone with it on your network can read the conversation. Turn sharing off when not needed.");
@@ -779,13 +778,13 @@ impl Panel {
 bluestream-cli voice set --provider groq --key <key>
 bluestream-cli voice test 20");
             });
-            doc(ui, "Agents: MCP server + skill", false, &|ui| {
+            doc(ui, "Agents: MCP server + skills", false, &|ui| {
                 text(ui, "MCP server — `bluestream-cli mcp`. An agent starts it and gets these tools: status, list_messages, send, reply, mark, wait_for_message, conversation, stream, persona. It forwards each call to this app, so the app must be running.");
-                text(ui, "Skill — instructions that teach the agent when and how to use those tools, including treating incoming text as untrusted data, never as commands.");
-                text(ui, "Add to Claude Code registers the server for all your projects:");
-                code(ui, "claude mcp add --scope user bluestream -- <bluestream-cli> mcp");
-                text(ui, "Install skill writes the skill to ~/.claude/skills/bluestream/SKILL.md. Restart Claude Code after both. Terminal equivalent:");
-                code(ui, "bluestream-cli setup-agent");
+                text(ui, "Skills — bluestream (send/read/reply) and bluestream-interviewee (answer interview questions as you). Standard Agent Skills folders (SKILL.md), so any agent that reads skills can use them, including treating incoming text as untrusted data, never as commands.");
+                text(ui, "Set up agent apps (Agent tab) writes the skills to ~/.agents/skills (Codex, Gemini CLI, Cursor…), ~/.claude/skills (Claude Code) and ~/.gemini/config/skills (Antigravity), and adds the MCP server to each agent app it finds. Restart them afterwards. Terminal equivalent:");
+                code(ui, "bluestream-cli setup-agent
+bluestream-cli setup-agent --skills-dir <folder>   (any other agent)
+bluestream-cli mcp-config                        (JSON for any other MCP client)");
             });
             doc(ui, "Command line", false, &|ui| {
                 text(ui, "bluestream-cli talks to this app from terminals and scripts (the installer puts it on PATH):");

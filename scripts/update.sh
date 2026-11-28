@@ -139,12 +139,15 @@ else
   fi
 fi
 
-# ---- 5. refresh the Claude Code skills, if you installed them ----------------------
-for s in bluestream bluestream-interviewee; do
-  dst="$HOME/.claude/skills/$s/SKILL.md"
-  if [ -f "$dst" ] && ! cmp -s "skills/$s/SKILL.md" "$dst"; then
-    cp "skills/$s/SKILL.md" "$dst"; say "Updated the $s skill for Claude Code."
-  fi
+# ---- 5. refresh the agent skills wherever you installed them ----------------------
+# (bluestream-cli setup-agent puts them in these folders; a --skills-dir folder is yours to update.)
+for root in "$HOME/.agents/skills" "$HOME/.claude/skills" "$HOME/.gemini/config/skills"; do
+  for s in bluestream bluestream-interviewee; do
+    dst="$root/$s/SKILL.md"
+    if [ -f "$dst" ] && ! cmp -s "skills/$s/SKILL.md" "$dst"; then
+      cp "skills/$s/SKILL.md" "$dst"; say "Updated the $s skill in $root"
+    fi
+  done
 done
 
 if [ "${#CHANGED[@]}" != 0 ]; then

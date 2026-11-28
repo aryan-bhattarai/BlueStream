@@ -395,7 +395,7 @@ fn setup_helper(flags: &Flags, dir: &Path, mut cfg: Config) -> Result<(), String
         _ => {
             println!("How should questions be answered on this computer?");
             println!("  1) Built-in agent with an AI API key — Claude, Gemini, OpenAI, Qwen, OpenRouter, Groq, DeepSeek, Ollama… (recommended)");
-            println!("  2) Claude Code or another MCP agent (no API key here; you run the agent)");
+            println!("  2) Your own agent app: Claude Code, Antigravity, Gemini CLI, Codex, Cursor… (no API key here; you run the agent)");
             println!("  3) Skip for now");
             loop {
                 if let Some(i) = pick(&ask("Choose", "1"), 3, 0) {
@@ -474,7 +474,7 @@ fn setup_helper(flags: &Flags, dir: &Path, mut cfg: Config) -> Result<(), String
             crate::agents::setup_all()
                 .iter()
                 .for_each(|l| println!("  {l}"));
-            println!("  Start answering with:  claude \"/bluestream-interviewee\"");
+            println!("  Then, in your agent, ask it to use the bluestream-interviewee skill (Claude Code: claude \"/bluestream-interviewee\").");
         }
         _ => cfg.agent.enabled = false,
     }

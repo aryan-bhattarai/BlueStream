@@ -34,8 +34,13 @@ USAGE:
   bluestream-cli voice test [SECS]      listen here for SECS (default 20) and print what's
                                         heard, without sending anything
   bluestream-cli mcp                    run as an MCP server on stdio (for AI agents)
-  bluestream-cli setup-agent            install the agent skill + register with Claude Code
-  bluestream-cli skill                  print the agent skill (for other agent frameworks)
+  bluestream-cli setup-agent            install the agent skills and add the MCP server to every
+                                        agent app found: Claude Code, Antigravity, Gemini CLI,
+                                        Codex, Cursor (skills also go to ~/.agents/skills)
+  bluestream-cli setup-agent --skills-dir DIR
+                                        also write the skills into DIR (any other agent's folder)
+  bluestream-cli mcp-config             print the MCP server config JSON (for any other MCP client)
+  bluestream-cli skill [interviewee]    print a skill's text
 ";
 
 fn text_arg(rest: &[String]) -> Result<String, String> {
@@ -131,14 +136,40 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some(("voice", rest)) => voice(rest),
-        Some(("setup-agent", _)) => {
+        Some(("setup-agent", rest)) => {
             bluestream::agents::setup_all()
                 .iter()
                 .for_each(|l| println!("{l}"));
+            match rest {
+                [] => Ok(()),
+                [flag, dir] if flag == "--skills-dir" => {
+                    for p in bluestream::agents::install_skills_into(std::path::Path::new(dir))? {
+                        println!("✓ skill written to {}", p.display());
+                    }
+                    Ok(())
+                }
+                _ => Err("usage: bluestream-cli setup-agent [--skills-dir DIR]".into()),
+            }
+        }
+        Some(("mcp-config", _)) => {
+            println!(
+                "{}",
+                bluestream::agents::mcp_json(&bluestream::agents::cli_path())
+            );
             Ok(())
         }
-        Some(("skill", _)) => {
-            print!("{}", bluestream::agents::SKILL_MD);
+        Some(("skill", rest)) => {
+            match rest.first().map(String::as_str) {
+                None | Some("bluestream") => print!("{}", bluestream::agents::SKILL_MD),
+                Some("interviewee" | "bluestream-interviewee") => {
+                    print!("{}", bluestream::agents::INTERVIEWEE_SKILL_MD);
+                }
+                Some(other) => {
+                    return Err(format!(
+                        "unknown skill: {other} (bluestream or interviewee)"
+                    ))
+                }
+            }
             Ok(())
         }
         Some(("status", _)) => {

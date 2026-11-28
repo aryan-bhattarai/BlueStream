@@ -138,12 +138,15 @@ if (-not $changed) {
   Say "Updated $($changed -join ', ') in $Dest"
 }
 
-# ---- 5. refresh the Claude Code skills, if you installed them --------------------
-foreach ($s in 'bluestream', 'bluestream-interviewee') {
-  $dst = Join-Path $env:USERPROFILE ".claude\skills\$s\SKILL.md"
-  $src = Join-Path $Repo "skills\$s\SKILL.md"
-  if ((Test-Path $dst) -and (Get-FileHash $src).Hash -ne (Get-FileHash $dst).Hash) {
-    Copy-Item $src $dst -Force; Say "Updated the $s skill for Claude Code."
+# ---- 5. refresh the agent skills wherever you installed them --------------------
+# (bluestream-cli setup-agent puts them in these folders; a --skills-dir folder is yours to update.)
+foreach ($root in '.agents\skills', '.claude\skills', '.gemini\config\skills') {
+  foreach ($s in 'bluestream', 'bluestream-interviewee') {
+    $dst = Join-Path $env:USERPROFILE "$root\$s\SKILL.md"
+    $src = Join-Path $Repo "skills\$s\SKILL.md"
+    if ((Test-Path $dst) -and (Get-FileHash $src).Hash -ne (Get-FileHash $dst).Hash) {
+      Copy-Item $src $dst -Force; Say "Updated the $s skill in ~\$root"
+    }
   }
 }
 Say "Done: $(Invoke-Git log -1 --format='%h %s' HEAD)"
